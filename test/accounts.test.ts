@@ -1,0 +1,123 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+
+import sharp from 'sharp';
+
+import { base, call, form, image, newAdmin, newUser } from './helpers.ts';
+
+test('register, sign in, sign out', async () => {
+  const user = await newUser('Nino');
+  const me = await call('GET', '/me', user.token);
+  assert.equal(me.body.name, 'Nino');
+  assert.equal(me.body.verification.status, 'none');
+  assert.ok(!JSON.stringify(me.body).includes('assword'));
+
+  const again = { name: 'Other', phone: user.phone, password: 'secret1' };
+  assert.equal((await call('POST', '/auth/register', undefined, again)).code, 'phone-taken');
+  const wrong = await call('POST', '/auth/login', undefined, { phone: user.phone, password: 'nope' });
+  assert.deepEqual([wrong.status, wrong.code], [401, 'wrong-login']);
+  assert.equal((await call('POST', '/auth/logout', user.token)).status, 204);
+  assert.equal((await call('GET', '/me', user.token)).status, 401);
+});
+
+test('nobody becomes an admin by asking', async () => {
+  const account = { name: 'Sly', phone: '599111222', password: 'secret1', role: 'admin' };
+  const { body } = await call('POST', '/auth/register', undefined, account);
+  assert.equal(body.user.role, 'user');
+  await call('PATCH', '/me', body.token, { name: 'Sly', role: 'admin' });
+  assert.equal((await call('GET', '/admin/listings', body.token)).status, 403);
+  assert.equal((await call('GET', '/admin/listings')).status, 401);
+});
+
+test('password reset by code', async () => {
+  const user = await newUser();
+  const { phone } = user;
+  assert.equal((await call('POST', '/auth/password/code', undefined, { phone })).status, 204);
+  assert.equal((await call('POST', '/auth/password/code', undefined, { phone })).code, 'too-many-attempts');
+  const wrong = await call('POST', '/auth/password/verify', undefined, { phone, code: '9999' });
+  assert.equal(wrong.code, 'invalid-code');
+  const { body } = await call('POST', '/auth/password/verify', undefined, { phone, code: '1234' });
+  const change = { resetToken: body.resetToken, password: 'brand-new' };
+  const done = await call('POST', '/auth/password/reset', undefined, change);
+  assert.equal(done.status, 200);
+  assert.equal((await call('GET', '/me', done.body.token)).status, 200);
+  assert.equal((await call('GET', '/me', user.token)).status, 401, 'old sessions end');
+  assert.equal((await call('POST', '/auth/password/reset', undefined, change)).code, 'invalid-token');
+  const login = (password: string) => call('POST', '/auth/login', undefined, { phone, password });
+  assert.equal((await login('brand-new')).status, 200);
+  assert.equal((await login('secret1')).status, 401);
+});
+
+test('the code stops working after five guesses, also parallel ones', async () => {
+  const { phone } = await newUser();
+  await call('POST', '/auth/password/code', undefined, { phone });
+  const guess = (code: string) => call('POST', '/auth/password/verify', undefined, { phone, code });
+  await Promise.all(['0001', '0002', '0003', '0004', '0005'].map(guess));
+  assert.equal((await guess('1234')).code, 'invalid-code');
+});
+
+test('an unknown phone gets the same answer', async () => {
+  const { status } = await call('POST', '/auth/password/code', undefined, { phone: '599000000' });
+  assert.equal(status, 204);
+});
+
+test('too many wrong passwords are blocked', async () => {
+  const { phone } = await newUser();
+  const wrong = { phone, password: 'wrong' };
+  await Promise.all(Array.from({ length: 20 }, () => call('POST', '/auth/login', undefined, wrong)));
+  assert.equal((await call('POST', '/auth/login', undefined, wrong)).status, 429);
+});
+
+test('documents are private and an admin decides', async () => {
+  const [user, stranger, admin] = [await newUser(), await newUser(), await newAdmin()];
+  const slots = ['licenseFront', 'licenseBack', 'idFront', 'idBack'];
+  const send = (list: string[]) =>
+    call('POST', '/me/verification', user.token, form(list, { identity: 'idCard' }));
+  assert.equal((await send(slots.slice(1))).code, 'photos-missing');
+  assert.equal((await send(slots)).body.verification.status, 'pending');
+  assert.equal((await send(slots)).code, 'already-submitted');
+
+  const waiting = await call('GET', '/admin/verifications', admin.token);
+  const url = waiting.body[0].photos.idFront.replace('/v1', '');
+  assert.equal((await call('GET', url)).status, 404);
+  assert.equal((await call('GET', url, stranger.token)).status, 404);
+  assert.equal((await call('GET', url, user.token)).status, 200);
+  assert.equal((await call('GET', url, admin.token)).status, 200);
+
+  const decide = (status: string, reason?: string) =>
+    call('POST', `/admin/verifications/${user.id}`, admin.token, { status, reason });
+  assert.equal((await decide('rejected', 'Blurry')).status, 204);
+  const { verification } = (await call('GET', '/me', user.token)).body;
+  assert.deepEqual(verification, { status: 'rejected', reason: 'Blurry' });
+  assert.equal((await send(slots)).body.verification.status, 'pending');
+  assert.equal((await call('GET', url, user.token)).status, 404, 'old photos are deleted');
+  assert.equal((await decide('approved')).status, 204);
+  assert.equal((await decide('rejected')).code, 'already-reviewed');
+});
+
+test('photos are checked and lose their GPS position', async () => {
+  const user = await newUser();
+  assert.ok((await sharp(image).metadata()).exif, 'the test photo has hidden data');
+  const bad = form(['avatar'], undefined, Buffer.from('<script>alert(1)</script>'));
+  assert.equal((await call('PUT', '/me/avatar', user.token, bad)).code, 'invalid-image');
+  const { body } = await call('PUT', '/me/avatar', user.token, form(['avatar']));
+  const photo = await fetch(base + body.avatarUrl);
+  assert.equal(photo.headers.get('content-type'), 'image/webp');
+  const metadata = await sharp(Buffer.from(await photo.arrayBuffer())).metadata();
+  assert.equal(metadata.exif, undefined);
+});
+
+test('bad requests get clear errors', async () => {
+  const { token } = await newUser();
+  assert.equal((await call('GET', '/health')).status, 200);
+  assert.equal((await call('GET', '/nothing')).code, 'not-found');
+  assert.equal((await call('GET', '/cars/abc')).code, 'invalid-input');
+  assert.equal((await call('GET', '/files/..%2f..%2fpackage.json')).code, 'invalid-input');
+  assert.equal((await call('PUT', '/me/avatar', token, form(['other']))).code, 'invalid-files');
+  const broken = await fetch(`${base}/v1/auth/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: '{',
+  });
+  assert.equal(broken.status, 400);
+});
