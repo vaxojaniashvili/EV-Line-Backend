@@ -9,7 +9,7 @@ import { calculatePrice, type ExtraId, OWNER_PLACE } from './pricing.ts';
 /**
  * pending -> confirmed -> active -> completed
  *         -> declined (by the owner)
- * pending or confirmed -> cancelled (by the renter)
+ * pending or confirmed -> cancelled (the renter asks, the car's owner or an admin agrees)
  *
  * Every change that depends on other bookings first locks the car's row, so two people can never get
  * the same car for the same days.
@@ -108,6 +108,7 @@ export async function answerRental(id: string, ownerId: string, answer: 'confirm
     if (car.ownerId !== ownerId) throw notFound();
     const [rental] = await tx.select().from(rentals).where(eq(rentals.id, id)).for('update');
     if (rental?.status !== 'pending') throw new ApiError(409, 'already-answered');
+    if (rental.cancelRequest === 'pending') throw new ApiError(409, 'cancel-requested');
 
     // Waiting for the owner must not use up paid time.
     const startsAt = new Date(Math.max(rental.startsAt.getTime(), Date.now()));
@@ -122,15 +123,54 @@ export async function answerRental(id: string, ownerId: string, answer: 'confirm
   });
 }
 
-export async function cancelRental(id: string, renterId: string) {
+/** The booking stays as it is until somebody agrees. A refused renter may ask again. */
+export async function requestCancel(id: string, renterId: string) {
   await findMyRental(id, renterId);
   const [rental] = await db
     .update(rentals)
-    .set({ status: 'cancelled' })
+    .set({ cancelRequest: 'pending' })
     .where(and(eq(rentals.id, id), inArray(rentals.status, ['pending', 'confirmed'])))
     .returning();
   if (!rental) throw new ApiError(409, 'cannot-cancel');
   return rental;
+}
+
+/** Without `ownerId` an admin answers, who may do it for any car. */
+export async function answerCancel(id: string, answer: 'approved' | 'rejected', ownerId?: string) {
+  const { carId } = await findRental(id);
+  if (ownerId && !(await db.$count(cars, and(eq(cars.id, carId), eq(cars.ownerId, ownerId)))))
+    throw notFound();
+  const [rental] = await db
+    .update(rentals)
+    .set(answer === 'approved' ? { status: 'cancelled', cancelRequest: answer } : { cancelRequest: answer })
+    .where(
+      and(
+        eq(rentals.id, id),
+        eq(rentals.cancelRequest, 'pending'),
+        inArray(rentals.status, ['pending', 'confirmed']),
+      ),
+    )
+    .returning();
+  if (!rental) throw new ApiError(409, 'already-answered');
+  return rental;
+}
+
+/** The renter sees it like an accepted wish to cancel. */
+export async function cancelByAdmin(id: string) {
+  await findRental(id);
+  const [rental] = await db
+    .update(rentals)
+    .set({ status: 'cancelled', cancelRequest: 'approved' })
+    .where(and(eq(rentals.id, id), inArray(rentals.status, ['pending', 'confirmed'])))
+    .returning();
+  if (!rental) throw new ApiError(409, 'cannot-cancel');
+  return rental;
+}
+
+/** Ends the rental without the return photos and releases the owner's money. */
+export async function completeByAdmin(id: string) {
+  await findRental(id);
+  return returnCar(id, null);
 }
 
 export async function extendRental(id: string, renterId: string) {
@@ -140,6 +180,7 @@ export async function extendRental(id: string, renterId: string) {
     const [rental] = await tx.select().from(rentals).where(eq(rentals.id, id)).for('update');
     if (rental?.status !== 'confirmed' && rental?.status !== 'active')
       throw new ApiError(409, 'cannot-extend');
+    if (rental.cancelRequest === 'pending') throw new ApiError(409, 'cancel-requested');
     const endsAt = addDays(rental.endsAt, 1);
     await assertFree(tx, carId, rental.startsAt, endsAt, id);
     const [updated] = await tx
@@ -184,7 +225,8 @@ export async function pickUp(id: string, renterId: string, pickupPhotos: FileMap
     if (out) throw new ApiError(409, 'car-busy');
     const [rental] = await tx
       .update(rentals)
-      .set({ status: 'active', pickedUpAt: new Date(), locked: false, pickupPhotos })
+      // Taking the car also takes back a wish to cancel.
+      .set({ status: 'active', pickedUpAt: new Date(), locked: false, pickupPhotos, cancelRequest: null })
       .where(and(eq(rentals.id, id), eq(rentals.status, 'confirmed')))
       .returning();
     if (!rental) throw new ApiError(409, 'not-confirmed');
@@ -192,7 +234,7 @@ export async function pickUp(id: string, renterId: string, pickupPhotos: FileMap
   });
 }
 
-export async function returnCar(id: string, returnPhotos: FileMap) {
+export async function returnCar(id: string, returnPhotos: FileMap | null) {
   const [rental] = await db
     .update(rentals)
     .set({ status: 'completed', returnedAt: new Date(), locked: true, returnPhotos })

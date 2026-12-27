@@ -5,6 +5,7 @@ import { z } from 'zod';
 import { db } from '../../db/client.ts';
 import { cars, rentals } from '../../db/schema.ts';
 import { acceptPhotos, pickPhotos, readUpload, withSavedPhotos } from '../../lib/files.ts';
+import { live } from '../../lib/live.ts';
 import { currentUser, requireUser } from '../../lib/session.ts';
 import { idParams } from '../../lib/validation.ts';
 import { carDto } from '../cars.ts';
@@ -37,7 +38,16 @@ const rentalDto = (rental: service.Rental) => ({
   locked: rental.locked,
   pickedUpAt: rental.pickedUpAt?.getTime() ?? null,
   returnedAt: rental.returnedAt?.getTime() ?? null,
+  cancelRequest: rental.cancelRequest,
 });
+
+/** A booking changes something for the renter, the car's owner and the admins. */
+export async function announceRental({ renterId, carId }: service.Rental) {
+  const [car] = await db.select({ ownerId: cars.ownerId }).from(cars).where(eq(cars.id, carId));
+  live.tell(renterId, 'rentals');
+  if (car) live.tell(car.ownerId, 'requests', 'balance');
+  live.tellAdmins();
+}
 
 export const rentalRoutes = Router();
 rentalRoutes.use(requireUser);
@@ -56,20 +66,28 @@ rentalRoutes.get('/', async (_req, res) => {
 
 rentalRoutes.post('/', async (req, res) => {
   const rental = await service.createRental(currentUser(res).id, newRentalSchema.parse(req.body));
+  await announceRental(rental);
   res.status(201).json(rentalDto(rental));
 });
 
+/** Only asks. The car's owner or an admin decides. */
 rentalRoutes.post('/:id/cancel', async (req, res) => {
-  res.json(rentalDto(await service.cancelRental(idParams.parse(req.params).id, currentUser(res).id)));
+  const rental = await service.requestCancel(idParams.parse(req.params).id, currentUser(res).id);
+  await announceRental(rental);
+  res.json(rentalDto(rental));
 });
 
 rentalRoutes.post('/:id/extend', async (req, res) => {
-  res.json(rentalDto(await service.extendRental(idParams.parse(req.params).id, currentUser(res).id)));
+  const rental = await service.extendRental(idParams.parse(req.params).id, currentUser(res).id);
+  await announceRental(rental);
+  res.json(rentalDto(rental));
 });
 
 rentalRoutes.put('/:id/lock', async (req, res) => {
   const { locked } = z.object({ locked: z.boolean() }).parse(req.body);
-  res.json(rentalDto(await service.setLocked(idParams.parse(req.params).id, currentUser(res).id, locked)));
+  const rental = await service.setLocked(idParams.parse(req.params).id, currentUser(res).id, locked);
+  await announceRental(rental);
+  res.json(rentalDto(rental));
 });
 
 /** The five photos are what starts and ends a rental. */
@@ -81,5 +99,6 @@ rentalRoutes.post('/:id/inspections/:stage', acceptPhotos(INSPECTION_SLOTS), asy
   const rental = await withSavedPhotos(user.id, photos, true, (ids) =>
     stage === 'pickup' ? service.pickUp(id, user.id, ids) : service.returnCar(id, ids),
   );
+  await announceRental(rental);
   res.json(rentalDto(rental));
 });

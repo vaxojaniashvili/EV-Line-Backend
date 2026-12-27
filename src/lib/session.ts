@@ -1,4 +1,4 @@
-import { and, eq, gt } from 'drizzle-orm';
+import { and, eq, gt, isNull } from 'drizzle-orm';
 import type { Request, RequestHandler, Response } from 'express';
 
 import { db, type Db } from '../db/client.ts';
@@ -18,17 +18,24 @@ export async function createSession(userId: string, tx: Db = db) {
 
 export const bearerToken = (req: Request) => req.headers.authorization?.match(/^Bearer (\S+)$/)?.[1];
 
+export async function findSession(token: string): Promise<User | undefined> {
+  const [row] = await db
+    .select({ user: users })
+    .from(sessions)
+    .innerJoin(users, eq(users.id, sessions.userId))
+    .where(
+      and(eq(sessions.tokenHash, sha256(token)), gt(sessions.expiresAt, new Date()), isNull(users.blockedAt)),
+    );
+  return row?.user;
+}
+
 /** Finds out who is asking. Guests pass through, but a dead token is reported so the app can sign out. */
 export const readUser: RequestHandler = async (req, res, next) => {
   const token = bearerToken(req);
   if (token) {
-    const [row] = await db
-      .select({ user: users })
-      .from(sessions)
-      .innerJoin(users, eq(users.id, sessions.userId))
-      .where(and(eq(sessions.tokenHash, sha256(token)), gt(sessions.expiresAt, new Date())));
-    if (!row) throw new ApiError(401, 'signed-out');
-    res.locals.user = row.user;
+    const user = await findSession(token);
+    if (!user) throw new ApiError(401, 'signed-out');
+    res.locals.user = user;
   }
   next();
 };

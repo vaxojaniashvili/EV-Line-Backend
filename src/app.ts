@@ -6,7 +6,7 @@ import helmet from 'helmet';
 import { config } from './config.ts';
 import { ApiError, errorHandler, notFound } from './lib/errors.ts';
 import { readUser } from './lib/session.ts';
-import { adminRoutes } from './modules/admin.ts';
+import { adminRoutes } from './modules/admin/index.ts';
 import { authRoutes } from './modules/auth.ts';
 import { carRoutes } from './modules/cars.ts';
 import { chargerRoutes } from './modules/chargers.ts';

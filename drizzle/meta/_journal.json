@@ -8,6 +8,20 @@
       "when": 1798284874874,
       "tag": "0000_init",
       "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "7",
+      "when": 1798378225209,
+      "tag": "0001_cancel_request",
+      "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1798380684608,
+      "tag": "0002_admin_control",
+      "breakpoints": true
     }
   ]
 }

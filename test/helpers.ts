@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { after } from 'node:test';
 
+import { eq } from 'drizzle-orm';
 import sharp from 'sharp';
 
 // Set before the server's modules load: every test file gets its own empty database in memory.
@@ -18,16 +19,19 @@ Object.assign(process.env, {
   COMMISSION_PERCENT: '15',
 });
 const { createApp } = await import('../src/app.ts');
+const { startLive } = await import('../src/lib/live.ts');
 const { db, closeDb } = await import('../src/db/client.ts');
 const { ensureUser } = await import('../src/db/seed-data.ts');
-export { db };
+export { db, eq };
 export const schema = await import('../src/db/schema.ts');
 
 const server = createApp().listen(0);
+const stopLive = startLive(server);
 await new Promise((resolve) => server.once('listening', resolve));
 export const base = `http://localhost:${(server.address() as AddressInfo).port}`;
 
 after(async () => {
+  stopLive();
   server.closeAllConnections();
   await new Promise((resolve) => server.close(resolve));
   await closeDb();
@@ -66,7 +70,9 @@ export function form(slots: string[], data?: unknown, content: Buffer = image) {
 let nextPhone = 555000000;
 export async function newUser(name = 'Test User') {
   const phone = String(nextPhone++);
+  await call('POST', '/auth/register/code', undefined, { phone });
   const { status, body } = await call('POST', '/auth/register', undefined, {
+    code: '1234',
     name,
     phone,
     password: 'secret1',
@@ -74,6 +80,13 @@ export async function newUser(name = 'Test User') {
   if (status !== 201) throw new Error(`register failed: ${JSON.stringify(body)}`);
   return { phone, token: body.token as string, id: body.user.id as string };
 }
+
+/** Lets the phone get another code without waiting a minute. */
+export const skipCodeWait = (phone: string) =>
+  db
+    .update(schema.passwordResets)
+    .set({ sentAt: new Date(0) })
+    .where(eq(schema.passwordResets.phone, phone));
 
 export async function newAdmin() {
   const account = { name: 'Admin', phone: String(nextPhone++), password: 'secret1' };

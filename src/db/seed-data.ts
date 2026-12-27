@@ -23,9 +23,22 @@ export async function ensureUser({ password, ...values }: Account, role: 'user' 
   return user!;
 }
 
-/** Accounts, cars and stations to develop with. Runs once and never touches later changes. */
+/** The made-up charging sessions end after some minutes. Each start begins them again, so some stay busy. */
+export async function restartDemoSessions() {
+  for (const { id, connectors } of DEMO_CHARGERS) {
+    const [saved] = await db.select().from(chargers).where(eq(chargers.id, id));
+    // Stations that an admin has changed keep their connectors.
+    const same =
+      saved?.connectors.map(({ type }) => type).join() === connectors.map(({ type }) => type).join();
+    const ended =
+      same && saved?.connectors.some(({ state }) => state.status === 'busy' && state.endsAt < Date.now());
+    if (ended) await db.update(chargers).set({ connectors }).where(eq(chargers.id, id));
+  }
+}
+
+/** Accounts, cars and stations to develop with. Added once, and later changes to them stay. */
 export async function seedDemo() {
-  if (await db.$count(users, eq(users.phone, DEMO_ADMIN.phone))) return;
+  if (await db.$count(users, eq(users.phone, DEMO_ADMIN.phone))) return restartDemoSessions();
   const user = await ensureUser(DEMO_USER, 'user');
   await db
     .insert(verifications)

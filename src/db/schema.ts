@@ -47,6 +47,8 @@ export const users = pgTable('users', {
   passwordHash: text().notNull(),
   role: roleEnum().notNull().default('user'),
   avatarFileId: uuid(),
+  /** Set by an admin. The person cannot sign in. */
+  blockedAt: time(),
   createdAt: createdAt(),
 });
 
@@ -63,7 +65,10 @@ export const sessions = pgTable(
   (t) => [index().on(t.userId)],
 );
 
-/** One row per phone, also for unknown phones, so the answers do not reveal who has an account. */
+/**
+ * One-time codes sent to phones: for a new account, and for a forgotten password.
+ * One row per phone, also for unknown phones, so the answers do not reveal who has an account.
+ */
 export const passwordResets = pgTable('password_resets', {
   phone: text().primaryKey(),
   codeHash: text(),
@@ -131,15 +136,17 @@ export const cars = pgTable(
     isPhoto: boolean().notNull().default(true),
     /** Registration and identity photos. Never sent to other users. */
     documents: jsonb().$type<FileMap>().notNull().default({}),
+    /** Deleted by an admin. The row stays because old bookings and earnings refer to it. */
+    deletedAt: time(),
     createdAt: createdAt(),
   },
   (t) => [
     index().on(t.ownerId),
     index().on(t.status),
-    // A rejected car must not keep the plate from its real owner.
+    // A rejected or deleted car must not keep the plate from its real owner.
     uniqueIndex()
       .on(t.plate)
-      .where(sql`${t.status} <> 'rejected'`),
+      .where(sql`${t.status} <> 'rejected' and ${t.deletedAt} is null`),
   ],
 );
 
@@ -182,6 +189,8 @@ export const rentals = pgTable(
     returnedAt: time(),
     pickupPhotos: jsonb().$type<FileMap>(),
     returnPhotos: jsonb().$type<FileMap>(),
+    /** The renter's wish to cancel. Only the car's owner or an admin can agree. `approved` also when an admin cancels. */
+    cancelRequest: reviewEnum(),
     createdAt: createdAt(),
   },
   (t) => [index().on(t.carId, t.status), index().on(t.renterId)],

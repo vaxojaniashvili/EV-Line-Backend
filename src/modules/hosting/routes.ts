@@ -1,4 +1,4 @@
-import { and, desc, eq, ne } from 'drizzle-orm';
+import { and, desc, eq, isNull, ne } from 'drizzle-orm';
 import { Router } from 'express';
 import { z } from 'zod';
 
@@ -15,41 +15,24 @@ import {
   withSavedPhotos,
 } from '../../lib/files.ts';
 import { parseIban } from '../../lib/iban.ts';
+import { live } from '../../lib/live.ts';
 import { currentUser, requireUser } from '../../lib/session.ts';
 import { idParams } from '../../lib/validation.ts';
 import type { CarRow } from '../cars.ts';
 import { ownerEarning } from '../rentals/pricing.ts';
-import { answerRental, type Rental } from '../rentals/service.ts';
+import { announceRental } from '../rentals/routes.ts';
+import { answerCancel, answerRental, type Rental } from '../rentals/service.ts';
 import { getBalance, requestWithdrawal } from './balance.ts';
+import { carFields } from './car-fields.ts';
 
 const PHOTO_SLOTS = ['front', 'back', 'side', 'interior'];
 const DOCUMENT_SLOTS = ['registration', 'identity'];
 const acceptListing = acceptPhotos([...PHOTO_SLOTS, ...DOCUMENT_SLOTS]);
 
-/** AB-123-CD, or the older ABC-123. */
-const plate = z
-  .string()
-  .transform((value) => value.toUpperCase().replace(/[^A-Z0-9]/g, ''))
-  .pipe(z.string().regex(/^([A-Z]{2}\d{3}[A-Z]{2}|[A-Z]{3}\d{3})$/))
-  .transform((value) =>
-    value.replace(/^([A-Z]+)(\d{3})([A-Z]*)$/, (_, a, b, c) => [a, b, c].filter(Boolean).join('-')),
-  );
-
 const listingSchema = z
   .object({
-    brand: z.string().trim().min(2).max(40),
-    model: z.string().trim().min(1).max(60),
-    year: z
-      .number()
-      .int()
-      .min(1990)
-      .refine((year) => year <= new Date().getFullYear() + 1),
-    plate,
-    fuel: z.enum(['electric', 'hybrid']),
+    ...carFields,
     body: z.enum(['suv', 'sedan']),
-    seats: z.number().int().min(1).max(9),
-    rangeKm: z.number().int().min(50).max(1500),
-    pricePerDay: z.number().int().min(30).max(5000),
     place: z.object({
       latitude: z.number().min(-90).max(90),
       longitude: z.number().min(-180).max(180),
@@ -93,6 +76,7 @@ const requestDto = (rental: Rental, renterName: string) => ({
   total: rental.total,
   earning: ownerEarning(rental.total, rental.commissionPercent),
   status: rental.status,
+  cancelRequest: rental.cancelRequest,
   inspections: { pickup: fileUrls(rental.pickupPhotos ?? {}), return: fileUrls(rental.returnPhotos ?? {}) },
 });
 
@@ -115,10 +99,15 @@ async function findMine(id: string, ownerId: string) {
   const [car] = await db
     .select()
     .from(cars)
-    .where(and(eq(cars.id, id), eq(cars.ownerId, ownerId)));
+    .where(and(eq(cars.id, id), eq(cars.ownerId, ownerId), isNull(cars.deletedAt)));
   if (!car) throw notFound();
   return car;
 }
+
+const announceListing = (ownerId: string) => {
+  live.tell(ownerId, 'listings');
+  live.tellAdmins();
+};
 
 export const hostingRoutes = Router();
 hostingRoutes.use(requireUser);
@@ -127,7 +116,7 @@ hostingRoutes.get('/listings', async (_req, res) => {
   const rows = await db
     .select()
     .from(cars)
-    .where(eq(cars.ownerId, currentUser(res).id))
+    .where(and(eq(cars.ownerId, currentUser(res).id), isNull(cars.deletedAt)))
     .orderBy(desc(cars.createdAt));
   res.json(rows.map(listingDto));
 });
@@ -147,6 +136,7 @@ hostingRoutes.post('/listings', acceptListing, async (req, res) => {
       .catch(plateTaken);
     return rows[0]!;
   });
+  announceListing(ownerId);
   res.status(201).json(listingDto(car));
 });
 
@@ -172,6 +162,7 @@ hostingRoutes.put('/listings/:id', acceptListing, async (req, res) => {
   });
   const old: Record<string, string> = { ...before.photos, ...before.documents };
   await deleteFiles(Object.keys(files).flatMap((slot) => old[slot] ?? []));
+  announceListing(ownerId);
   res.json(listingDto(car));
 });
 
@@ -179,6 +170,9 @@ hostingRoutes.patch('/listings/:id', async (req, res) => {
   const { paused } = z.object({ paused: z.boolean() }).parse(req.body);
   const { id } = await findMine(idParams.parse(req.params).id, currentUser(res).id);
   const [car] = await db.update(cars).set({ paused }).where(eq(cars.id, id)).returning();
+  announceListing(car!.ownerId);
+  // It appears on the dashboard, or leaves it.
+  live.tellEveryone('cars');
   res.json(listingDto(car!));
 });
 
@@ -191,6 +185,7 @@ hostingRoutes.delete('/listings/:id', async (req, res) => {
     .returning();
   if (!car) throw new ApiError(409, 'already-published');
   await deleteFiles([...Object.values(car.photos), ...Object.values(car.documents)]);
+  announceListing(car.ownerId);
   res.status(204).end();
 });
 
@@ -210,8 +205,16 @@ hostingRoutes.get('/requests', async (_req, res) => {
 hostingRoutes.post('/requests/:id/answer', async (req, res) => {
   const { answer } = z.object({ answer: z.enum(['confirmed', 'declined']) }).parse(req.body);
   const rental = await answerRental(idParams.parse(req.params).id, currentUser(res).id, answer);
+  await announceRental(rental);
   const [renter] = await db.select().from(users).where(eq(users.id, rental.renterId));
   res.json(requestDto(rental, renter!.name));
+});
+
+/** The renter wants to cancel. An admin can answer this too. */
+hostingRoutes.post('/requests/:id/cancellation', async (req, res) => {
+  const { status } = z.object({ status: z.enum(['approved', 'rejected']) }).parse(req.body);
+  await announceRental(await answerCancel(idParams.parse(req.params).id, status, currentUser(res).id));
+  res.status(204).end();
 });
 
 hostingRoutes.get('/balance', async (_req, res) => {
@@ -223,5 +226,8 @@ hostingRoutes.post('/withdrawals', async (req, res) => {
   const input = z.object({ amount: z.number().int().min(1), iban: z.string().max(60) }).parse(req.body);
   const iban = parseIban(input.iban);
   if (!iban) throw new ApiError(400, 'invalid-iban');
-  res.status(201).json(withdrawalDto(await requestWithdrawal(currentUser(res).id, input.amount, iban)));
+  const withdrawal = await requestWithdrawal(currentUser(res).id, input.amount, iban);
+  live.tell(withdrawal.userId, 'balance');
+  live.tellAdmins();
+  res.status(201).json(withdrawalDto(withdrawal));
 });

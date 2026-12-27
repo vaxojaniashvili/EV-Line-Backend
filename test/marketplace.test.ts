@@ -146,7 +146,7 @@ test('pickup only during the rental, and a late car stays taken', async () => {
   assert.equal((await book(next.token, carId)).status, 201);
 });
 
-test('cancel frees the days, and strangers cannot touch a booking', async () => {
+test('a booking is cancelled only when the owner or an admin agrees, and strangers cannot touch a booking', async () => {
   const { owner, renter, carId } = await setup();
   const { id } = (await book(renter.token, carId)).body;
   await answer(owner.token, id, 'confirmed');
@@ -155,9 +155,48 @@ test('cancel frees the days, and strangers cannot touch a booking', async () => 
     assert.equal((await call('POST', `/rentals/${id}/${action}`, other.token)).status, 404);
   }
   assert.equal((await inspect(other.token, id, 'pickup')).status, 404);
-  assert.equal((await call('POST', `/rentals/${id}/cancel`, renter.token)).body.status, 'cancelled');
+  const admin = await h.newAdmin();
+  const ask = () => call('POST', `/rentals/${id}/cancel`, renter.token);
+  const decide = (token: string, status: string, side = 'hosting/requests') =>
+    call('POST', `/${side}/${id}/cancellation`, token, { status });
+  assert.equal((await decide(owner.token, 'approved')).code, 'already-answered', 'nobody asked yet');
+
+  const asked = await ask();
+  assert.equal(asked.body.status, 'confirmed');
+  assert.equal(asked.body.cancelRequest, 'pending');
+  assert.equal((await book(other.token, carId)).code, 'car-busy', 'asking does not free the car');
+  assert.equal((await call('POST', `/rentals/${id}/extend`, renter.token)).code, 'cancel-requested');
+  assert.equal((await decide(renter.token, 'approved')).status, 404, 'the renter cannot agree');
+  assert.equal((await decide(renter.token, 'approved', 'admin/rentals')).status, 403);
+  const waiting = await call('GET', '/admin/rentals?status=cancelRequested', admin.token);
+  assert.ok(waiting.body.items.some((item: { id: string }) => item.id === id));
+  assert.ok((await call('GET', '/admin/stats', admin.token)).body.waiting.cancellations >= 1);
+
+  assert.equal((await decide(owner.token, 'rejected')).status, 204);
+  const [kept] = (await call('GET', '/rentals', renter.token)).body;
+  assert.deepEqual([kept.status, kept.cancelRequest], ['confirmed', 'rejected']);
+  await ask();
+  assert.equal((await decide(admin.token, 'approved', 'admin/rentals')).status, 204);
+  assert.equal((await decide(owner.token, 'rejected')).code, 'already-answered');
+  assert.equal((await call('GET', '/rentals', renter.token)).body[0].status, 'cancelled');
   assert.equal((await book(other.token, carId)).status, 201);
   assert.equal((await call('GET', '/rentals', renter.token)).body[0].car.id, carId);
+});
+
+test('an unanswered booking also needs a yes to be cancelled, and pickup takes the wish back', async () => {
+  const { owner, renter, carId } = await setup();
+  const { id } = (await book(renter.token, carId)).body;
+  const ask = () => call('POST', `/rentals/${id}/cancel`, renter.token);
+  const decide = (status: string) =>
+    call('POST', `/hosting/requests/${id}/cancellation`, owner.token, { status });
+  assert.equal((await ask()).body.status, 'pending');
+  assert.equal((await answer(owner.token, id, 'confirmed')).code, 'cancel-requested');
+  await decide('rejected');
+  assert.equal((await answer(owner.token, id, 'confirmed')).status, 200);
+  await ask();
+  const picked = await inspect(renter.token, id, 'pickup');
+  assert.deepEqual([picked.body.status, picked.body.cancelRequest], ['active', null]);
+  assert.equal((await decide('approved')).code, 'already-answered');
 });
 
 test('a rejected car can be corrected, a published one only paused', async () => {

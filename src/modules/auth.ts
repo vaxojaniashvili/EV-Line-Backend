@@ -10,6 +10,7 @@ import { db } from '../db/client.ts';
 import { passwordResets, sessions, users } from '../db/schema.ts';
 import { checkPassword, hashPassword, newToken, sha256 } from '../lib/crypto.ts';
 import { ApiError, isUniqueViolation } from '../lib/errors.ts';
+import { live } from '../lib/live.ts';
 import { bearerToken, createSession } from '../lib/session.ts';
 import { sendSms } from '../lib/sms.ts';
 import { passwordSchema, phoneSchema } from '../lib/validation.ts';
@@ -23,8 +24,10 @@ const RESET_TOKEN_VALID_FOR = 10 * MINUTE;
 
 const name = z.string().trim().min(2).max(80);
 const loginSchema = z.object({ phone: phoneSchema, password: z.string().max(200) });
-const registerSchema = z.object({ name, phone: phoneSchema, password: passwordSchema });
-const codeSchema = z.object({ phone: phoneSchema, code: z.string().regex(/^\d{4}$/) });
+const code = z.string().regex(/^\d{4}$/);
+const onlyPhoneSchema = z.object({ phone: phoneSchema });
+const registerSchema = z.object({ name, phone: phoneSchema, password: passwordSchema, code });
+const codeSchema = z.object({ phone: phoneSchema, code });
 const resetSchema = z.object({ resetToken: z.string().min(1).max(200), password: passwordSchema });
 
 const tooMany = () => new ApiError(429, 'too-many-attempts');
@@ -42,53 +45,28 @@ const failedLogins = rateLimit({
   },
 });
 
-export const authRoutes = Router();
+/** Told only to somebody who knows the password or has the phone. */
+const blocked = () => new ApiError(403, 'blocked');
+const phoneTaken = () => new ApiError(409, 'phone-taken');
+const isRegistered = async (phone: string) => (await db.$count(users, eq(users.phone, phone))) > 0;
 
-authRoutes.post('/register', async (req, res) => {
-  const { password, ...values } = registerSchema.parse(req.body);
-  const passwordHash = await hashPassword(password);
-  try {
-    const [user] = await db
-      .insert(users)
-      .values({ ...values, passwordHash })
-      .returning();
-    res.status(201).json({ token: await createSession(user!.id), user: await userDto(user!) });
-  } catch (error) {
-    if (isUniqueViolation(error)) throw new ApiError(409, 'phone-taken');
-    throw error;
-  }
-});
-
-authRoutes.post('/login', failedLogins, async (req, res) => {
-  const { phone, password } = loginSchema.parse(req.body);
-  const [user] = await db.select().from(users).where(eq(users.phone, phone));
-  const correct = await checkPassword(password, user?.passwordHash ?? decoyHash);
-  if (!user || !correct) throw new ApiError(401, 'wrong-login');
-  res.json({ token: await createSession(user.id), user: await userDto(user) });
-});
-
-authRoutes.post('/logout', async (req, res) => {
-  const token = bearerToken(req);
-  if (token) await db.delete(sessions).where(eq(sessions.tokenHash, sha256(token)));
-  res.status(204).end();
-});
-
-authRoutes.post('/password/code', async (req, res) => {
-  const { phone } = z.object({ phone: phoneSchema }).parse(req.body);
-  const code = config.OTP_FIXED_CODE || String(randomInt(10_000)).padStart(4, '0');
+/** Saves a new code for the phone and sends it. With `send: false` only the limits are counted. */
+async function issueCode(phone: string, { send }: { send: boolean }) {
+  const newCode = config.OTP_FIXED_CODE || String(randomInt(10_000)).padStart(4, '0');
   const now = new Date();
-
-  const known = await db.transaction(async (tx) => {
+  await db.transaction(async (tx) => {
     const [last] = await tx
       .select()
       .from(passwordResets)
       .where(eq(passwordResets.phone, phone))
       .for('update');
-    if (last && now.getTime() - last.sentAt.getTime() < CODE.resendAfter) throw tooMany();
+    if (last && now.getTime() - last.sentAt.getTime() < CODE.resendAfter) {
+      throw new ApiError(429, 'code-already-sent');
+    }
     const sameDay = last && now.getTime() - last.windowStartedAt.getTime() < DAY;
     if (sameDay && last.sentCount >= CODE.perDay) throw tooMany();
     const values = {
-      codeHash: sha256(`${phone}:${code}`),
+      codeHash: sha256(`${phone}:${newCode}`),
       attempts: 0,
       expiresAt: new Date(now.getTime() + CODE.validFor),
       sentAt: now,
@@ -100,15 +78,22 @@ authRoutes.post('/password/code', async (req, res) => {
       .insert(passwordResets)
       .values({ phone, ...values })
       .onConflictDoUpdate({ target: passwordResets.phone, set: values });
-    return (await tx.$count(users, eq(users.phone, phone))) > 0;
   });
-  // The answer is the same for unknown phones.
-  if (known) await sendSms(phone, `EV Line: ${code}`);
-  res.status(204).end();
-});
+  if (!send) return;
+  try {
+    await sendSms(phone, `EV Line: ${newCode}`);
+  } catch (error) {
+    // Nothing arrived, so the person may try again at once.
+    await db
+      .update(passwordResets)
+      .set({ sentAt: new Date(0) })
+      .where(eq(passwordResets.phone, phone));
+    throw error;
+  }
+}
 
-authRoutes.post('/password/verify', async (req, res) => {
-  const { phone, code } = codeSchema.parse(req.body);
+/** Throws when the code is wrong, old, or was guessed too many times. */
+async function checkCode(phone: string, typed: string) {
   // Counting and checking the limit in one statement leaves no gap for parallel guesses.
   const [row] = await db
     .update(passwordResets)
@@ -122,8 +107,66 @@ authRoutes.post('/password/verify', async (req, res) => {
       ),
     )
     .returning();
-  if (row?.codeHash !== sha256(`${phone}:${code}`)) throw new ApiError(400, 'invalid-code');
+  if (row?.codeHash !== sha256(`${phone}:${typed}`)) throw new ApiError(400, 'invalid-code');
+}
 
+export const authRoutes = Router();
+
+authRoutes.post('/register/code', async (req, res) => {
+  const { phone } = onlyPhoneSchema.parse(req.body);
+  if (await isRegistered(phone)) throw phoneTaken();
+  await issueCode(phone, { send: true });
+  res.status(204).end();
+});
+
+/** The code proves that the phone belongs to the person. */
+authRoutes.post('/register', async (req, res) => {
+  const { password, code: typed, ...values } = registerSchema.parse(req.body);
+  if (await isRegistered(values.phone)) throw phoneTaken();
+  await checkCode(values.phone, typed);
+  const passwordHash = await hashPassword(password);
+  try {
+    const user = await db.transaction(async (tx) => {
+      const [created] = await tx
+        .insert(users)
+        .values({ ...values, passwordHash })
+        .returning();
+      await tx.update(passwordResets).set({ codeHash: null }).where(eq(passwordResets.phone, values.phone));
+      return created!;
+    });
+    live.tellAdmins();
+    res.status(201).json({ token: await createSession(user.id), user: await userDto(user) });
+  } catch (error) {
+    if (isUniqueViolation(error)) throw phoneTaken();
+    throw error;
+  }
+});
+
+authRoutes.post('/login', failedLogins, async (req, res) => {
+  const { phone, password } = loginSchema.parse(req.body);
+  const [user] = await db.select().from(users).where(eq(users.phone, phone));
+  const correct = await checkPassword(password, user?.passwordHash ?? decoyHash);
+  if (!user || !correct) throw new ApiError(401, 'wrong-login');
+  if (user.blockedAt) throw blocked();
+  res.json({ token: await createSession(user.id), user: await userDto(user) });
+});
+
+authRoutes.post('/logout', async (req, res) => {
+  const token = bearerToken(req);
+  if (token) await db.delete(sessions).where(eq(sessions.tokenHash, sha256(token)));
+  res.status(204).end();
+});
+
+authRoutes.post('/password/code', async (req, res) => {
+  const { phone } = onlyPhoneSchema.parse(req.body);
+  // The answer is the same for unknown phones.
+  await issueCode(phone, { send: await isRegistered(phone) });
+  res.status(204).end();
+});
+
+authRoutes.post('/password/verify', async (req, res) => {
+  const { phone, code: typed } = codeSchema.parse(req.body);
+  await checkCode(phone, typed);
   const resetToken = newToken();
   await db
     .update(passwordResets)
@@ -155,9 +198,11 @@ authRoutes.post('/password/reset', async (req, res) => {
       .where(eq(users.phone, reset.phone))
       .returning();
     if (!user) return null;
+    if (user.blockedAt) throw blocked();
     await tx.delete(sessions).where(eq(sessions.userId, user.id));
     return { user, token: await createSession(user.id, tx) };
   });
   if (!result) throw new ApiError(400, 'invalid-token');
+  live.disconnect(result.user.id);
   res.json({ token: result.token, user: await userDto(result.user) });
 });

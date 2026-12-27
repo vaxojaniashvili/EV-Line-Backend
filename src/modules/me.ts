@@ -6,6 +6,7 @@ import { db } from '../db/client.ts';
 import { cars, favorites, users, verifications } from '../db/schema.ts';
 import { ApiError, isUniqueViolation, notFound } from '../lib/errors.ts';
 import { acceptPhotos, deleteFiles, fileUrl, pickPhotos, readUpload, withSavedPhotos } from '../lib/files.ts';
+import { live } from '../lib/live.ts';
 import { currentUser, requireUser, type User } from '../lib/session.ts';
 import { idParams } from '../lib/validation.ts';
 
@@ -43,6 +44,8 @@ meRoutes.patch('/', async (req, res) => {
     .set(values)
     .where(eq(users.id, currentUser(res).id))
     .returning();
+  live.tell(user!.id, 'me');
+  live.tellAdmins();
   res.json(await userDto(user!));
 });
 
@@ -54,6 +57,7 @@ meRoutes.put('/avatar', acceptPhotos(['avatar']), async (req, res) => {
     return row!;
   });
   if (avatarFileId) await deleteFiles([avatarFileId]);
+  live.tell(id, 'me');
   res.json(await userDto(user));
 });
 
@@ -92,6 +96,8 @@ meRoutes.post('/verification', acceptPhotos(DOCUMENT_SLOTS), async (req, res) =>
       });
   });
   if (before) await deleteFiles(Object.values(before.photos));
+  live.tell(user.id, 'me');
+  live.tellAdmins();
   res.status(201).json(await userDto(user));
 });
 

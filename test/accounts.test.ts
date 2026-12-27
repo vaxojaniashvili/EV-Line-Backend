@@ -3,7 +3,7 @@ import { test } from 'node:test';
 
 import sharp from 'sharp';
 
-import { base, call, form, image, newAdmin, newUser } from './helpers.ts';
+import { base, call, form, image, newAdmin, newUser, skipCodeWait } from './helpers.ts';
 
 test('register, sign in, sign out', async () => {
   const user = await newUser('Nino');
@@ -12,7 +12,7 @@ test('register, sign in, sign out', async () => {
   assert.equal(me.body.verification.status, 'none');
   assert.ok(!JSON.stringify(me.body).includes('assword'));
 
-  const again = { name: 'Other', phone: user.phone, password: 'secret1' };
+  const again = { name: 'Other', phone: user.phone, password: 'secret1', code: '1234' };
   assert.equal((await call('POST', '/auth/register', undefined, again)).code, 'phone-taken');
   const wrong = await call('POST', '/auth/login', undefined, { phone: user.phone, password: 'nope' });
   assert.deepEqual([wrong.status, wrong.code], [401, 'wrong-login']);
@@ -20,20 +20,35 @@ test('register, sign in, sign out', async () => {
   assert.equal((await call('GET', '/me', user.token)).status, 401);
 });
 
+test('an account needs the code from the phone', async () => {
+  const account = { name: 'Nika', phone: '599333444', password: 'secret1' };
+  const register = (code?: string) => call('POST', '/auth/register', undefined, { ...account, code });
+  assert.equal((await register()).code, 'invalid-input');
+  assert.equal((await register('1234')).code, 'invalid-code', 'no code was sent yet');
+  const send = () => call('POST', '/auth/register/code', undefined, { phone: account.phone });
+  assert.equal((await send()).status, 204);
+  assert.equal((await send()).code, 'code-already-sent');
+  assert.equal((await register('9999')).code, 'invalid-code');
+  assert.equal((await register('1234')).status, 201);
+  assert.equal((await send()).code, 'phone-taken');
+});
+
 test('nobody becomes an admin by asking', async () => {
-  const account = { name: 'Sly', phone: '599111222', password: 'secret1', role: 'admin' };
+  const account = { name: 'Sly', phone: '599111222', password: 'secret1', role: 'admin', code: '1234' };
+  await call('POST', '/auth/register/code', undefined, account);
   const { body } = await call('POST', '/auth/register', undefined, account);
   assert.equal(body.user.role, 'user');
   await call('PATCH', '/me', body.token, { name: 'Sly', role: 'admin' });
-  assert.equal((await call('GET', '/admin/listings', body.token)).status, 403);
-  assert.equal((await call('GET', '/admin/listings')).status, 401);
+  assert.equal((await call('GET', '/admin/cars', body.token)).status, 403);
+  assert.equal((await call('GET', '/admin/cars')).status, 401);
 });
 
 test('password reset by code', async () => {
   const user = await newUser();
   const { phone } = user;
+  await skipCodeWait(phone);
   assert.equal((await call('POST', '/auth/password/code', undefined, { phone })).status, 204);
-  assert.equal((await call('POST', '/auth/password/code', undefined, { phone })).code, 'too-many-attempts');
+  assert.equal((await call('POST', '/auth/password/code', undefined, { phone })).code, 'code-already-sent');
   const wrong = await call('POST', '/auth/password/verify', undefined, { phone, code: '9999' });
   assert.equal(wrong.code, 'invalid-code');
   const { body } = await call('POST', '/auth/password/verify', undefined, { phone, code: '1234' });
@@ -50,6 +65,7 @@ test('password reset by code', async () => {
 
 test('the code stops working after five guesses, also parallel ones', async () => {
   const { phone } = await newUser();
+  await skipCodeWait(phone);
   await call('POST', '/auth/password/code', undefined, { phone });
   const guess = (code: string) => call('POST', '/auth/password/verify', undefined, { phone, code });
   await Promise.all(['0001', '0002', '0003', '0004', '0005'].map(guess));
@@ -78,7 +94,7 @@ test('documents are private and an admin decides', async () => {
   assert.equal((await send(slots)).code, 'already-submitted');
 
   const waiting = await call('GET', '/admin/verifications', admin.token);
-  const url = waiting.body[0].photos.idFront.replace('/v1', '');
+  const url = waiting.body.items[0].photos.idFront.replace('/v1', '');
   assert.equal((await call('GET', url)).status, 404);
   assert.equal((await call('GET', url, stranger.token)).status, 404);
   assert.equal((await call('GET', url, user.token)).status, 200);
@@ -92,6 +108,8 @@ test('documents are private and an admin decides', async () => {
   assert.equal((await send(slots)).body.verification.status, 'pending');
   assert.equal((await call('GET', url, user.token)).status, 404, 'old photos are deleted');
   assert.equal((await decide('approved')).status, 204);
+  assert.equal((await decide('approved')).code, 'already-reviewed');
+  assert.equal((await decide('rejected', 'Expired')).status, 204, 'an approval can be taken back');
   assert.equal((await decide('rejected')).code, 'already-reviewed');
 });
 
