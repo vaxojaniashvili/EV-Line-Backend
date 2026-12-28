@@ -1,19 +1,21 @@
-/** The same rules as in the app (`features/booking/pricing.ts`), but this result is the one that counts. */
-const EXTRAS = { insurance: 25, childSeat: 10, delivery: 5 } as const;
+import type { PriceTerms } from '../../db/schema.ts';
 
-export type ExtraId = keyof typeof EXTRAS;
-export const EXTRA_IDS = Object.keys(EXTRAS) as ExtraId[];
-export const MAX_DAYS = 30;
-export const PICKUP_IDS = ['vake', 'airport', 'batumi'] as const;
 export const OWNER_PLACE = 'owner';
 
-const discountPercent = (days: number) => (days >= 14 ? 15 : days >= 7 ? 10 : 0);
+const percentFor = (discounts: PriceTerms['discounts'], days: number) =>
+  Math.max(0, ...discounts.filter((step) => days >= step.days).map(({ percent }) => percent));
 
-export function calculatePrice(pricePerDay: number, days: number, extras: ExtraId[]) {
+export function calculatePrice({ pricePerDay, extras, discounts }: PriceTerms, days: number) {
   const rent = pricePerDay * days;
-  const discount = Math.round((rent * discountPercent(days)) / 100);
-  const extrasPerDay = extras.reduce((sum, id) => sum + EXTRAS[id], 0);
+  const discount = Math.round((rent * percentFor(discounts, days)) / 100);
+  const extrasPerDay = extras.reduce((sum, extra) => sum + extra.pricePerDay, 0);
   return { total: rent - discount + extrasPerDay * days, dailyRate: pricePerDay + extrasPerDay };
+}
+
+type Booked = { days: number; dailyRate: number; priceTerms: PriceTerms | null };
+export function nextDayPrice({ days, dailyRate, priceTerms }: Booked) {
+  if (!priceTerms) return dailyRate;
+  return Math.max(0, calculatePrice(priceTerms, days + 1).total - calculatePrice(priceTerms, days).total);
 }
 
 export const ownerEarning = (total: number, commissionPercent: number) =>

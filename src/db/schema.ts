@@ -14,7 +14,7 @@ import {
   uuid,
 } from 'drizzle-orm/pg-core';
 
-/** Money is in whole GEL everywhere, as in the app. */
+import type { Settings } from '../modules/settings/schema.ts';
 
 const id = () => uuid().primaryKey().defaultRandom();
 const time = () => timestamp({ withTimezone: true });
@@ -23,6 +23,17 @@ const createdAt = () => time().notNull().defaultNow();
 export type LocalizedText = { ka: string; en: string; ru: string };
 export type Place = { latitude: number; longitude: number; address: string };
 export type FileMap = Record<string, string>;
+export type PickupPoint = {
+  id: string;
+  name: LocalizedText;
+  address: LocalizedText;
+  position: { latitude: number; longitude: number } | null;
+};
+export type PriceTerms = {
+  pricePerDay: number;
+  extras: { id: string; name: LocalizedText; pricePerDay: number }[];
+  discounts: { days: number; percent: number }[];
+};
 export type ConnectorState =
   { status: 'available' } | { status: 'offline' } | { status: 'busy'; startedAt: number; endsAt: number };
 export type Connector = { id: string; type: 'CCS2' | 'Type 2' | 'CHAdeMO' | 'GB/T'; state: ConnectorState };
@@ -47,12 +58,12 @@ export const users = pgTable('users', {
   passwordHash: text().notNull(),
   role: roleEnum().notNull().default('user'),
   avatarFileId: uuid(),
-  /** Set by an admin. The person cannot sign in. */
   blockedAt: time(),
+  termsAcceptedAt: time(),
+  deletedAt: time(),
   createdAt: createdAt(),
 });
 
-/** Only a hash of the token is stored, so a leaked database cannot be used to sign in. */
 export const sessions = pgTable(
   'sessions',
   {
@@ -61,21 +72,18 @@ export const sessions = pgTable(
       .notNull()
       .references(() => users.id, { onDelete: 'cascade' }),
     expiresAt: time().notNull(),
+    createdAt: createdAt(),
+    lastUsedAt: time().notNull().defaultNow(),
   },
-  (t) => [index().on(t.userId)],
+  (t) => [index().on(t.userId), index().on(t.expiresAt)],
 );
 
-/**
- * One-time codes sent to phones: for a new account, and for a forgotten password.
- * One row per phone, also for unknown phones, so the answers do not reveal who has an account.
- */
 export const passwordResets = pgTable('password_resets', {
   phone: text().primaryKey(),
   codeHash: text(),
   attempts: integer().notNull().default(0),
   expiresAt: time().notNull(),
   sentAt: time().notNull(),
-  /** Codes sent since `windowStartedAt`. */
   sentCount: integer().notNull().default(1),
   windowStartedAt: time().notNull(),
   resetTokenHash: text(),
@@ -86,7 +94,6 @@ export const files = pgTable('files', {
   ownerId: uuid()
     .notNull()
     .references(() => users.id),
-  /** Public files are opened by their unguessable id. Private ones need permission. */
   isPrivate: boolean().notNull(),
   createdAt: createdAt(),
 });
@@ -99,11 +106,11 @@ export const verifications = pgTable('verifications', {
   identity: text({ enum: ['idCard', 'passport'] }).notNull(),
   photos: jsonb().$type<FileMap>().notNull(),
   reason: text(),
+  confirmedRules: jsonb().$type<{ minAge: number; minExperience: number }>(),
   submittedAt: createdAt(),
   reviewedAt: time(),
 });
 
-/** Company cars belong to the admin account, all others to the people who added them. */
 export const cars = pgTable(
   'cars',
   {
@@ -126,24 +133,21 @@ export const cars = pgTable(
     horsepower: integer(),
     pricePerDay: integer().notNull(),
     featured: boolean().notNull().default(false),
+    featuredAt: time(),
     features: jsonb().$type<string[]>().notNull().default([]),
     description: jsonb().$type<LocalizedText>().notNull(),
-    /** Missing for company cars, which are handed over at the pickup points. */
     place: jsonb().$type<Place>(),
-    /** `front` is the main picture. */
+    pickupIds: jsonb().$type<string[]>(),
+    agreedPercent: integer(),
     photos: jsonb().$type<FileMap>().notNull(),
-    /** False for cut-out pictures of the company cars. */
     isPhoto: boolean().notNull().default(true),
-    /** Registration and identity photos. Never sent to other users. */
     documents: jsonb().$type<FileMap>().notNull().default({}),
-    /** Deleted by an admin. The row stays because old bookings and earnings refer to it. */
     deletedAt: time(),
     createdAt: createdAt(),
   },
   (t) => [
     index().on(t.ownerId),
     index().on(t.status),
-    // A rejected or deleted car must not keep the plate from its real owner.
     uniqueIndex()
       .on(t.plate)
       .where(sql`${t.status} <> 'rejected' and ${t.deletedAt} is null`),
@@ -180,16 +184,18 @@ export const rentals = pgTable(
     extras: jsonb().$type<string[]>().notNull(),
     pickupId: text().notNull(),
     place: jsonb().$type<Place>(),
+    pickup: jsonb().$type<PickupPoint>(),
+    deliveryAddress: text(),
+    priceTerms: jsonb().$type<PriceTerms>(),
     total: integer().notNull(),
+    paidAmount: integer().notNull().default(0),
     dailyRate: integer().notNull(),
-    /** Copied at booking time, so a later change does not touch old bookings. */
     commissionPercent: integer().notNull(),
     locked: boolean().notNull().default(true),
     pickedUpAt: time(),
     returnedAt: time(),
     pickupPhotos: jsonb().$type<FileMap>(),
     returnPhotos: jsonb().$type<FileMap>(),
-    /** The renter's wish to cancel. Only the car's owner or an admin can agree. `approved` also when an admin cancels. */
     cancelRequest: reviewEnum(),
     createdAt: createdAt(),
   },
@@ -204,7 +210,6 @@ export const withdrawals = pgTable(
       .notNull()
       .references(() => users.id),
     amount: integer().notNull(),
-    /** Whoever makes the transfer needs the full number. The app only gets the last 4 characters. */
     iban: text().notNull(),
     status: withdrawalEnum().notNull().default('pending'),
     createdAt: createdAt(),
@@ -222,4 +227,27 @@ export const chargers = pgTable('chargers', {
   powerKw: integer().notNull(),
   pricePerKwh: doublePrecision().notNull(),
   connectors: jsonb().$type<Connector[]>().notNull(),
+  note: jsonb().$type<LocalizedText>(),
 });
+
+export const settings = pgTable('settings', {
+  id: integer().primaryKey(),
+  data: jsonb().$type<Partial<Settings>>().notNull(),
+  promoFileId: uuid(),
+  updatedAt: time().notNull().defaultNow(),
+});
+
+export const adminActions = pgTable(
+  'admin_actions',
+  {
+    id: id(),
+    adminId: uuid()
+      .notNull()
+      .references(() => users.id),
+    action: text().notNull(),
+    details: jsonb(),
+    status: integer(),
+    createdAt: createdAt(),
+  },
+  (t) => [index().on(t.createdAt)],
+);

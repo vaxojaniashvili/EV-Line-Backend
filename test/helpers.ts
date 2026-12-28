@@ -7,21 +7,20 @@ import { after } from 'node:test';
 import { eq } from 'drizzle-orm';
 import sharp from 'sharp';
 
-// Set before the server's modules load: every test file gets its own empty database in memory.
 const storage = mkdtempSync(path.join(tmpdir(), 'ev-line-test-'));
 Object.assign(process.env, {
   NODE_ENV: 'test',
-  // Set TEST_DATABASE_URL to an empty database to run one test file on a real PostgreSQL.
   DATABASE_URL: process.env.TEST_DATABASE_URL ?? '',
   DATA_DIR: '',
   STORAGE_DIR: storage,
-  OTP_FIXED_CODE: '1234',
+  OTP_FIXED_CODE: '123456',
   COMMISSION_PERCENT: '15',
 });
 const { createApp } = await import('../src/app.ts');
 const { startLive } = await import('../src/lib/live.ts');
 const { db, closeDb } = await import('../src/db/client.ts');
 const { ensureUser } = await import('../src/db/seed-data.ts');
+const { calculatePrice } = await import('../src/modules/rentals/pricing.ts');
 export { db, eq };
 export const schema = await import('../src/db/schema.ts');
 
@@ -72,16 +71,15 @@ export async function newUser(name = 'Test User') {
   const phone = String(nextPhone++);
   await call('POST', '/auth/register/code', undefined, { phone });
   const { status, body } = await call('POST', '/auth/register', undefined, {
-    code: '1234',
+    code: '123456',
     name,
     phone,
-    password: 'secret1',
+    password: 'secret123',
   });
   if (status !== 201) throw new Error(`register failed: ${JSON.stringify(body)}`);
   return { phone, token: body.token as string, id: body.user.id as string };
 }
 
-/** Lets the phone get another code without waiting a minute. */
 export const skipCodeWait = (phone: string) =>
   db
     .update(schema.passwordResets)
@@ -89,7 +87,7 @@ export const skipCodeWait = (phone: string) =>
     .where(eq(schema.passwordResets.phone, phone));
 
 export async function newAdmin() {
-  const account = { name: 'Admin', phone: String(nextPhone++), password: 'secret1' };
+  const account = { name: 'Admin', phone: String(nextPhone++), password: 'secret123' };
   await ensureUser(account, 'admin');
   const { body } = await call('POST', '/auth/login', undefined, account);
   return { token: body.token as string, id: body.user.id as string };
@@ -116,6 +114,7 @@ export const listing = (changes = {}) => ({
   pricePerDay: 100,
   place: { latitude: 41.7, longitude: 44.8, address: 'Vake, Tbilisi' },
   description: 'Clean car',
+  agreedPercent: 15,
   ...changes,
 });
 export const LISTING_FILES = ['front', 'back', 'side', 'interior', 'registration', 'identity'];
@@ -127,8 +126,21 @@ export async function publishedCar(ownerToken: string, adminToken: string, chang
   return body.id as string;
 }
 
-export const book = (token: string, carId: string, changes = {}) =>
-  call('POST', '/rentals', token, { carId, startOffset: 0, days: 3, extras: ['insurance'], ...changes });
+export async function book(
+  token: string,
+  carId: string,
+  changes: { days?: number; [key: string]: unknown } = {},
+) {
+  const body = { carId, startOffset: 0, days: 3, extras: ['insurance'], ...changes };
+  const [car] = await db.select().from(schema.cars).where(eq(schema.cars.id, carId));
+  const { extras, discounts } = (await call('GET', '/settings')).body;
+  const chosen = extras.filter(({ id }: { id: string }) => body.extras.includes(id));
+  const terms = { pricePerDay: car!.pricePerDay, extras: chosen, discounts };
+  const { total } = calculatePrice(terms, body.days);
+  return call('POST', '/rentals', token, { total, ...body });
+}
+export const pay = (adminToken: string, id: string, paid = true) =>
+  call('POST', `/admin/rentals/${id}/paid`, adminToken, { paid });
 export const answer = (token: string, id: string, value: string) =>
   call('POST', `/hosting/requests/${id}/answer`, token, { answer: value });
 export const inspect = (token: string, id: string, stage: string, slots = INSPECTION) =>

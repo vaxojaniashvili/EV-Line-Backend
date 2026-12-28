@@ -15,6 +15,7 @@ const text = z.object({
   en: z.string().trim().min(2).max(120),
   ru: z.string().trim().min(2).max(120),
 });
+const note = z.string().trim().min(2).max(200);
 const chargerSchema = z.object({
   name: text,
   address: text,
@@ -27,24 +28,24 @@ const chargerSchema = z.object({
       z.object({
         type: z.enum(['CCS2', 'Type 2', 'CHAdeMO', 'GB/T']),
         status: z.enum(['available', 'busy', 'offline']),
-        /** Until a busy connector becomes free. */
         minutes: z.number().int().min(1).max(1440).nullish(),
       }),
     )
     .min(1)
     .max(12)
     .refine((list) => list.every(({ status, minutes }) => status !== 'busy' || minutes)),
+  note: z.object({ ka: note, en: note, ru: note }).nullish(),
 });
 
-function toRow({ connectors, ...rest }: z.infer<typeof chargerSchema>, before: Connector[] = []) {
+function toRow({ connectors, note, ...rest }: z.infer<typeof chargerSchema>, before: Connector[] = []) {
   const now = Date.now();
   return {
     ...rest,
+    note: note ?? null,
     connectors: connectors.map(({ type, status, minutes }, index): Connector => {
       const id = String(index + 1);
       if (status !== 'busy') return { id, type, state: { status } };
       const old = before[index]?.state;
-      // The car that is charging already keeps its start, so the progress does not jump back.
       const startedAt = old?.status === 'busy' && old.endsAt > now ? old.startedAt : now;
       return { id, type, state: { status, startedAt, endsAt: now + minutes! * MINUTE } };
     }),

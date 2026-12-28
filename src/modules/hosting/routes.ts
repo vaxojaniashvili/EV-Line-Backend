@@ -1,10 +1,9 @@
 import { and, desc, eq, isNull, ne } from 'drizzle-orm';
-import { Router } from 'express';
+import { type RequestHandler, Router } from 'express';
 import { z } from 'zod';
 
-import { config } from '../../config.ts';
 import { db } from '../../db/client.ts';
-import { cars, rentals, users, type withdrawals } from '../../db/schema.ts';
+import { cars, type LocalizedText, rentals, users, type withdrawals } from '../../db/schema.ts';
 import { ApiError, isUniqueViolation, notFound } from '../../lib/errors.ts';
 import {
   acceptPhotos,
@@ -20,8 +19,9 @@ import { currentUser, requireUser } from '../../lib/session.ts';
 import { idParams } from '../../lib/validation.ts';
 import type { CarRow } from '../cars.ts';
 import { ownerEarning } from '../rentals/pricing.ts';
-import { announceRental } from '../rentals/routes.ts';
-import { answerCancel, answerRental, type Rental } from '../rentals/service.ts';
+import { announceRental, extrasOf } from '../rentals/routes.ts';
+import { answerCancel, answerRental, type Rental, settingsChanged } from '../rentals/service.ts';
+import { readSettings, reasonTexts } from '../settings/store.ts';
 import { getBalance, requestWithdrawal } from './balance.ts';
 import { carFields } from './car-fields.ts';
 
@@ -39,6 +39,7 @@ const listingSchema = z
       address: z.string().trim().min(3).max(120),
     }),
     description: z.string().trim().max(500),
+    agreedPercent: z.number().int(),
   })
   .transform(({ body, description, ...rest }) => ({
     ...rest,
@@ -46,11 +47,18 @@ const listingSchema = z
     description: { ka: description, en: description, ru: description },
   }));
 
-/** The owner's own view of a car. The document photos are not sent back. */
-const listingDto = (car: CarRow) => ({
+async function readListing(data: unknown) {
+  const details = listingSchema.parse(data);
+  const { carPrice, commissionPercent } = await readSettings();
+  if (details.pricePerDay < carPrice.min || details.pricePerDay > carPrice.max) throw settingsChanged();
+  if (details.agreedPercent !== commissionPercent) throw settingsChanged();
+  return details;
+}
+
+const listingDto = (car: CarRow, reasons: LocalizedText[]) => ({
   id: car.id,
   status: car.status,
-  rejectReason: car.rejectReason,
+  rejectReason: reasonTexts(reasons, car.rejectReason),
   paused: car.paused,
   brand: car.brand,
   model: car.model,
@@ -73,9 +81,12 @@ const requestDto = (rental: Rental, renterName: string) => ({
   startsAt: rental.startsAt.getTime(),
   endsAt: rental.endsAt.getTime(),
   days: rental.days,
+  extras: extrasOf(rental),
+  deliveryAddress: rental.deliveryAddress,
   total: rental.total,
   earning: ownerEarning(rental.total, rental.commissionPercent),
   status: rental.status,
+  paid: rental.paidAmount >= rental.total,
   cancelRequest: rental.cancelRequest,
   inspections: { pickup: fileUrls(rental.pickupPhotos ?? {}), return: fileUrls(rental.returnPhotos ?? {}) },
 });
@@ -109,6 +120,14 @@ const announceListing = (ownerId: string) => {
   live.tellAdmins();
 };
 
+const MAX_WAITING = 10;
+const fewWaiting: RequestHandler = async (_req, res, next) => {
+  const mine = eq(cars.ownerId, currentUser(res).id);
+  const waiting = await db.$count(cars, and(mine, eq(cars.status, 'pending'), isNull(cars.deletedAt)));
+  if (waiting >= MAX_WAITING) throw new ApiError(409, 'too-many-listings');
+  next();
+};
+
 export const hostingRoutes = Router();
 hostingRoutes.use(requireUser);
 
@@ -118,13 +137,14 @@ hostingRoutes.get('/listings', async (_req, res) => {
     .from(cars)
     .where(and(eq(cars.ownerId, currentUser(res).id), isNull(cars.deletedAt)))
     .orderBy(desc(cars.createdAt));
-  res.json(rows.map(listingDto));
+  const { rejectReasons } = await readSettings();
+  res.json(rows.map((car) => listingDto(car, rejectReasons.cars)));
 });
 
-hostingRoutes.post('/listings', acceptListing, async (req, res) => {
+hostingRoutes.post('/listings', fewWaiting, acceptListing, async (req, res) => {
   const { id: ownerId } = currentUser(res);
   const upload = readUpload(req);
-  const details = listingSchema.parse(upload.data);
+  const details = await readListing(upload.data);
   const files = pickPhotos(upload.photos, [...PHOTO_SLOTS, ...DOCUMENT_SLOTS]);
   const car = await withSavedPhotos(ownerId, files, isDocument, async (ids) => {
     const photos = pick(ids, PHOTO_SLOTS);
@@ -137,16 +157,15 @@ hostingRoutes.post('/listings', acceptListing, async (req, res) => {
     return rows[0]!;
   });
   announceListing(ownerId);
-  res.status(201).json(listingDto(car));
+  res.status(201).json(listingDto(car, []));
 });
 
-/** Corrects a rejected car and sends it for review again. Photos that are not sent stay as they were. */
 hostingRoutes.put('/listings/:id', acceptListing, async (req, res) => {
   const { id: ownerId } = currentUser(res);
   const before = await findMine(idParams.parse(req.params).id, ownerId);
   if (before.status !== 'rejected') throw new ApiError(409, 'not-rejected');
   const upload = readUpload(req);
-  const details = listingSchema.parse(upload.data);
+  const details = await readListing(upload.data);
   const files = pickPhotos(upload.photos, [], [...PHOTO_SLOTS, ...DOCUMENT_SLOTS]);
   const car = await withSavedPhotos(ownerId, files, isDocument, async (ids) => {
     const photos = { ...before.photos, ...pick(ids, PHOTO_SLOTS) };
@@ -163,7 +182,7 @@ hostingRoutes.put('/listings/:id', acceptListing, async (req, res) => {
   const old: Record<string, string> = { ...before.photos, ...before.documents };
   await deleteFiles(Object.keys(files).flatMap((slot) => old[slot] ?? []));
   announceListing(ownerId);
-  res.json(listingDto(car));
+  res.json(listingDto(car, []));
 });
 
 hostingRoutes.patch('/listings/:id', async (req, res) => {
@@ -171,12 +190,10 @@ hostingRoutes.patch('/listings/:id', async (req, res) => {
   const { id } = await findMine(idParams.parse(req.params).id, currentUser(res).id);
   const [car] = await db.update(cars).set({ paused }).where(eq(cars.id, id)).returning();
   announceListing(car!.ownerId);
-  // It appears on the dashboard, or leaves it.
   live.tellEveryone('cars');
-  res.json(listingDto(car!));
+  res.json(listingDto(car!, []));
 });
 
-/** Only for cars that were never published. Published ones have bookings and money, so they are paused. */
 hostingRoutes.delete('/listings/:id', async (req, res) => {
   const { id } = await findMine(idParams.parse(req.params).id, currentUser(res).id);
   const [car] = await db
@@ -189,7 +206,6 @@ hostingRoutes.delete('/listings/:id', async (req, res) => {
   res.status(204).end();
 });
 
-/** Bookings that other people made for my cars. */
 hostingRoutes.get('/requests', async (_req, res) => {
   const rows = await db
     .select({ rental: rentals, renterName: users.name })
@@ -201,7 +217,6 @@ hostingRoutes.get('/requests', async (_req, res) => {
   res.json(rows.map(({ rental, renterName }) => requestDto(rental, renterName)));
 });
 
-/** The car's owner decides, not the app's admin. */
 hostingRoutes.post('/requests/:id/answer', async (req, res) => {
   const { answer } = z.object({ answer: z.enum(['confirmed', 'declined']) }).parse(req.body);
   const rental = await answerRental(idParams.parse(req.params).id, currentUser(res).id, answer);
@@ -210,7 +225,6 @@ hostingRoutes.post('/requests/:id/answer', async (req, res) => {
   res.json(requestDto(rental, renter!.name));
 });
 
-/** The renter wants to cancel. An admin can answer this too. */
 hostingRoutes.post('/requests/:id/cancellation', async (req, res) => {
   const { status } = z.object({ status: z.enum(['approved', 'rejected']) }).parse(req.body);
   await announceRental(await answerCancel(idParams.parse(req.params).id, status, currentUser(res).id));
@@ -219,7 +233,7 @@ hostingRoutes.post('/requests/:id/cancellation', async (req, res) => {
 
 hostingRoutes.get('/balance', async (_req, res) => {
   const { withdrawals: rows, ...money } = await getBalance(currentUser(res).id);
-  res.json({ ...money, commissionPercent: config.COMMISSION_PERCENT, withdrawals: rows.map(withdrawalDto) });
+  res.json({ ...money, withdrawals: rows.map(withdrawalDto) });
 });
 
 hostingRoutes.post('/withdrawals', async (req, res) => {

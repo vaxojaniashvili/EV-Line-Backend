@@ -1,6 +1,5 @@
 import type { cars, Connector, chargers } from './schema.ts';
 
-/** The same demo cars and stations as in the app. Prices, plates and occupancy are made up. */
 type DemoCar = Omit<typeof cars.$inferInsert, 'ownerId' | 'photos'> & { image: string };
 
 const now = Date.now();

@@ -1,4 +1,4 @@
-import { and, desc, eq } from 'drizzle-orm';
+import { and, desc, eq, sql } from 'drizzle-orm';
 import { Router } from 'express';
 
 import { db } from '../db/client.ts';
@@ -10,8 +10,7 @@ import { idParams } from '../lib/validation.ts';
 
 export type CarRow = typeof cars.$inferSelect;
 
-/** What everybody may see. Documents, the review and the owner stay out. */
-export function carDto(car: CarRow, viewerId?: string) {
+export function carDto(car: CarRow, viewerId?: string, { withPlate = false } = {}) {
   const photos = fileUrls(car.photos);
   return {
     id: car.id,
@@ -29,11 +28,12 @@ export function carDto(car: CarRow, viewerId?: string) {
     acceleration: car.acceleration ?? undefined,
     horsepower: car.horsepower ?? undefined,
     seats: car.seats,
-    plate: car.plate,
+    plate: withPlate ? car.plate : undefined,
     featured: car.featured,
     features: car.features,
     description: car.description,
-    place: car.place ?? undefined,
+    place: (viewerId && car.place) || undefined,
+    pickupIds: (!car.place && car.pickupIds) || undefined,
   };
 }
 
@@ -46,7 +46,7 @@ carRoutes.get('/', async (_req, res) => {
     .select()
     .from(cars)
     .where(live)
-    .orderBy(desc(cars.featured), desc(cars.createdAt), cars.id);
+    .orderBy(desc(cars.featured), sql`${cars.featuredAt} desc nulls last`, desc(cars.createdAt), cars.id);
   res.json(rows.map((car) => carDto(car, optionalUser(res)?.id)));
 });
 

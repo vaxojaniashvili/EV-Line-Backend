@@ -1,84 +1,111 @@
-import type { Server } from 'node:http';
+import type { IncomingMessage, Server } from 'node:http';
 
 import { WebSocket, WebSocketServer } from 'ws';
 import { z } from 'zod';
 
+import { config } from '../config.ts';
+import { sha256 } from './crypto.ts';
+import { logError } from './errors.ts';
 import { findSession } from './session.ts';
 
-/** Names what changed. The app then asks for the new data itself, so nothing private is sent here. */
-export type Topic = 'me' | 'rentals' | 'requests' | 'listings' | 'balance' | 'cars' | 'chargers' | 'admin';
+export type Topic =
+  'me' | 'rentals' | 'requests' | 'listings' | 'balance' | 'cars' | 'chargers' | 'settings' | 'admin';
 
-type Client = { userId?: string; isAdmin: boolean };
+type Client = { isAdmin: boolean; userId?: string; tokenHash?: string; expiresAt?: Date };
 
 const HELLO_WITHIN = 5_000;
-/** Also shows the app that the connection is alive. */
 const HEARTBEAT = 25_000;
-/** The app asks for its data again, and learns there that it is signed out. */
 const REFUSED = 4401;
+
+const BUSY = 1013;
+const MAX = { total: 10_000, perAddress: 200, perPerson: 20, newPerMinute: 300 };
 
 const helloSchema = z.object({ token: z.string().max(200).nullable() });
 
-/** The people connected to this process. Several servers would need to pass the news between them. */
 const clients = new Map<WebSocket, Client>();
 
 const send = (socket: WebSocket, topics: Topic[]) => {
   if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ topics }));
 };
 
-/** Call these after the change is saved. */
+const open = new Map<string, number>();
+let recent = new Map<string, number>();
+const add = (counts: Map<string, number>, key: string, change = 1) => {
+  const count = (counts.get(key) ?? 0) + change;
+  if (count > 0) counts.set(key, count);
+  else counts.delete(key);
+  return count;
+};
+
+function addressOf(req: IncomingMessage) {
+  const forwarded = String(req.headers['x-forwarded-for'] ?? '').split(',');
+  const address = config.TRUST_PROXY ? forwarded.at(-config.TRUST_PROXY)?.trim() : '';
+  return address || (req.socket.remoteAddress ?? '');
+}
+
 export const live = {
   tell(userId: string, ...topics: Topic[]) {
     for (const [socket, client] of clients) if (client.userId === userId) send(socket, topics);
   },
-  /** Guests too. */
   tellEveryone(...topics: Topic[]) {
     for (const socket of clients.keys()) send(socket, topics);
   },
   tellAdmins() {
     for (const [socket, client] of clients) if (client.isAdmin) send(socket, ['admin']);
   },
-  /** For when the person's sessions end. */
+  disconnectSession(tokenHash: string) {
+    for (const [socket, client] of clients) if (client.tokenHash === tokenHash) socket.close(REFUSED);
+  },
   disconnect(userId: string) {
     for (const [socket, client] of clients) if (client.userId === userId) socket.close(REFUSED);
   },
 };
 
-/** Accepts sockets at `/v1/live`. The first message is `{ token }`, with null for guests. */
 export function startLive(server: Server) {
   const sockets = new WebSocketServer({ server, path: '/v1/live', maxPayload: 1024 });
-  sockets.on('connection', (socket) => {
+  const newMinute = setInterval(() => (recent = new Map()), 60_000);
+  sockets.on('connection', (socket, req) => {
+    socket.on('error', () => socket.terminate());
+    const address = addressOf(req);
+    const tooMany = add(recent, address) > MAX.newPerMinute || (open.get(address) ?? 0) >= MAX.perAddress;
+    if (tooMany || sockets.clients.size > MAX.total) return socket.close(BUSY);
+    add(open, address);
     const tooSlow = setTimeout(() => socket.close(REFUSED), HELLO_WITHIN);
     let alive = true;
     const heartbeat = setInterval(() => {
       if (!alive) return socket.terminate();
       alive = false;
       socket.ping();
-      if (clients.has(socket)) send(socket, []);
+      const client = clients.get(socket);
+      if (client?.expiresAt && client.expiresAt < new Date()) return socket.close(REFUSED);
+      if (client) send(socket, []);
     }, HEARTBEAT);
     socket.on('pong', () => (alive = true));
-    socket.on('error', () => socket.terminate());
     socket.on('close', () => {
       clearTimeout(tooSlow);
       clearInterval(heartbeat);
       clients.delete(socket);
+      add(open, address, -1);
     });
-    // The token is not in the address, because addresses end up in logs.
     socket.once('message', (data) => {
       void hello(String(data))
         .then((client) => {
           clearTimeout(tooSlow);
           if (!client) return socket.close(REFUSED);
           if (socket.readyState !== WebSocket.OPEN) return;
+          const mine = [...clients.values()].filter(({ userId }) => userId && userId === client.userId);
+          if (mine.length >= MAX.perPerson) return socket.close(BUSY);
           clients.set(socket, client);
           send(socket, []);
         })
         .catch((error) => {
-          console.error(error);
+          logError(error);
           socket.close(1011);
         });
     });
   });
   return () => {
+    clearInterval(newMinute);
     for (const socket of sockets.clients) socket.terminate();
     sockets.close();
   };
@@ -94,6 +121,13 @@ async function hello(text: string): Promise<Client | null> {
   const { data } = helloSchema.safeParse(message);
   if (!data) return null;
   if (data.token === null) return { isAdmin: false };
-  const user = await findSession(data.token);
-  return user ? { userId: user.id, isAdmin: user.role === 'admin' } : null;
+  const found = await findSession(data.token);
+  if (!found) return null;
+  const { user, session } = found;
+  return {
+    isAdmin: user.role === 'admin',
+    userId: user.id,
+    tokenHash: sha256(data.token),
+    expiresAt: session.expiresAt,
+  };
 }

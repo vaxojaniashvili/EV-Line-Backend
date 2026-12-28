@@ -45,16 +45,24 @@ test('the admin sees bookings, people and numbers, others do not', async () => {
 });
 
 const carDetails = (changes = {}) => {
-  const { place: _place, ...rest } = h.listing();
+  const { place: _place, agreedPercent: _percent, ...rest } = h.listing();
   const description = { ka: 'კარგი', en: 'Good', ru: 'Хорошая' };
-  return { ...rest, premium: false, features: ['awd'], description, ...changes };
+  return {
+    ...rest,
+    place: null,
+    pickupIds: ['vake'],
+    categories: [] as string[],
+    features: ['awd'],
+    description,
+    ...changes,
+  };
 };
 
 test('an admin adds, edits, hides and deletes cars', async () => {
   const [admin, renter] = [await newAdmin(), await verifiedUser()];
   const missing = await call('POST', '/admin/cars', admin.token, h.form(['back'], carDetails()));
   assert.equal(missing.code, 'photos-missing');
-  const details = carDetails({ premium: true, horsepower: 300 });
+  const details = carDetails({ categories: ['premium'], horsepower: 300 });
   const { body } = await call('POST', '/admin/cars', admin.token, h.form(['front'], details));
   const url = `/admin/cars/${body.id}`;
   const shown = async () => (await call('GET', `/cars/${body.id}`)).status === 200;
@@ -81,7 +89,6 @@ test('an admin adds, edits, hides and deletes cars', async () => {
   await call('PATCH', url, admin.token, { paused: false });
   assert.equal((await call('DELETE', url, renter.token)).status, 403);
 
-  // While somebody is booked the car cannot go. Afterwards the history stays.
   const rental = (await book(renter.token, body.id, { pickupId: 'vake' })).body;
   assert.equal((await call('DELETE', url, admin.token)).code, 'car-has-bookings');
   assert.equal((await call('POST', `/admin/rentals/${rental.id}/cancel`, admin.token)).status, 204);
@@ -122,7 +129,7 @@ test('a blocked person is signed out and cannot come back until unblocked', asyn
   const carId = await publishedCar(owner.token, admin.token);
   const block = (id: string, blocked: boolean) =>
     call('POST', `/admin/users/${id}/block`, admin.token, { blocked });
-  const login = () => call('POST', '/auth/login', undefined, { phone: owner.phone, password: 'secret1' });
+  const login = () => call('POST', '/auth/login', undefined, { phone: owner.phone, password: 'secret123' });
   assert.equal((await block(admin.id, true)).code, 'cannot-block-admin');
   assert.equal((await call('GET', '/me', admin.token)).status, 200, 'the admin is still signed in');
   assert.equal((await block(owner.id, true)).status, 204);
@@ -134,8 +141,11 @@ test('a blocked person is signed out and cannot come back until unblocked', asyn
 
   await h.skipCodeWait(owner.phone);
   await call('POST', '/auth/password/code', undefined, { phone: owner.phone });
-  const check = await call('POST', '/auth/password/verify', undefined, { phone: owner.phone, code: '1234' });
-  const reset = { resetToken: check.body.resetToken, password: 'secret2' };
+  const check = await call('POST', '/auth/password/verify', undefined, {
+    phone: owner.phone,
+    code: '123456',
+  });
+  const reset = { resetToken: check.body.resetToken, password: 'secret234' };
   assert.equal((await call('POST', '/auth/password/reset', undefined, reset)).code, 'blocked');
   await block(owner.id, false);
   assert.equal((await login()).status, 200);
@@ -152,6 +162,7 @@ test('an admin ends a rental whose return photos never came', async () => {
   await inspect(renter.token, id, 'pickup');
   assert.equal((await call('POST', `/admin/rentals/${id}/cancel`, admin.token)).code, 'cannot-cancel');
   assert.equal((await end()).status, 204);
+  await h.pay(admin.token, id);
   assert.ok((await call('GET', '/hosting/balance', owner.token)).body.available > 0);
   assert.equal((await call('GET', `/admin/rentals?userId=${owner.id}`, admin.token)).body.total, 1);
 });
@@ -180,4 +191,20 @@ test('an admin manages the chargers', async () => {
   assert.equal((await call('DELETE', `/admin/chargers/${body.id}`, admin.token)).status, 204);
   assert.equal((await call('DELETE', `/admin/chargers/${body.id}`, admin.token)).status, 404);
   assert.equal((await list()).length, 0);
+});
+
+test('every change of an admin is written down, also a refused one', async () => {
+  const [user, admin] = [await h.newUser(), await h.newAdmin()];
+  const rows = () =>
+    h.db.select().from(h.schema.adminActions).where(h.eq(h.schema.adminActions.adminId, admin.id));
+  await h.call('GET', '/admin/users', admin.token);
+  assert.equal((await rows()).length, 0, 'reading is not a change');
+  await h.call('POST', `/admin/users/${user.id}/block`, admin.token, { blocked: true });
+  await h.call('POST', `/admin/users/${admin.id}/block`, admin.token, { blocked: true });
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  const saved = (await rows()).map(({ action, details, status }) => ({ action, details, status }));
+  assert.deepEqual(new Set(saved.map(({ status }) => status)), new Set([204, 409]));
+  const [first] = saved.filter(({ status }) => status === 204);
+  assert.equal(first!.action, `POST /admin/users/${user.id}/block`);
+  assert.deepEqual(first!.details, { blocked: true });
 });

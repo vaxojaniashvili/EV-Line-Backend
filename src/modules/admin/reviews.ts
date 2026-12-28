@@ -9,7 +9,6 @@ import { live } from '../../lib/live.ts';
 import { idParams, reviewSchema } from '../../lib/validation.ts';
 import { alreadyReviewed, contains, hasPhone, listQuery, PAGE_SIZE, person } from './shared.ts';
 
-/** Only waiting items can be approved. An approval can be taken back later, with a reason. */
 const reviewable = (status: 'approved' | 'rejected') =>
   status === 'approved' ? (['pending'] as const) : (['pending', 'approved'] as const);
 
@@ -17,7 +16,6 @@ const search = (q: string) => (q ? or(contains(users.name, q), hasPhone(users.ph
 
 export const reviewRoutes = Router();
 
-/** The waiting list starts with the oldest, so nobody waits forever. The others start with the newest. */
 reviewRoutes.get('/verifications', async (req, res) => {
   const { q, page, status } = listQuery
     .extend({ status: z.enum(reviewEnum.enumValues).default('pending') })
@@ -42,7 +40,6 @@ reviewRoutes.get('/verifications', async (req, res) => {
   });
 });
 
-/** `:id` is the user's id. */
 reviewRoutes.post('/verifications/:id', async (req, res) => {
   const { id } = idParams.parse(req.params);
   const { status, reason } = reviewSchema.parse(req.body);
@@ -57,7 +54,6 @@ reviewRoutes.post('/verifications/:id', async (req, res) => {
   res.status(204).end();
 });
 
-/** Taking an approval back removes the car from the app, and the owner can correct it. */
 reviewRoutes.post('/listings/:id', async (req, res) => {
   const { id } = idParams.parse(req.params);
   const { status, reason } = reviewSchema.parse(req.body);
@@ -100,7 +96,6 @@ reviewRoutes.get('/withdrawals', async (req, res) => {
   });
 });
 
-/** `paid` after the bank transfer is made by hand. `rejected` gives the money back to the balance. */
 reviewRoutes.post('/withdrawals/:id', async (req, res) => {
   const { id } = idParams.parse(req.params);
   const { status } = z.object({ status: z.enum(['paid', 'rejected']) }).parse(req.body);

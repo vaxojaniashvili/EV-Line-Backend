@@ -5,24 +5,26 @@ import { db } from '../../db/client.ts';
 import { cars, rentals, users, verifications, withdrawals } from '../../db/schema.ts';
 import { currentUser, requireAdmin } from '../../lib/session.ts';
 import { ownerEarning } from '../rentals/pricing.ts';
+import { adminSettingsRoutes } from '../settings/routes.ts';
+import { actionRoutes, recordAction } from './audit.ts';
 import { adminCarRoutes } from './cars.ts';
 import { adminChargerRoutes } from './chargers.ts';
 import { adminRentalRoutes } from './rentals.ts';
 import { reviewRoutes } from './reviews.ts';
 import { adminUserRoutes } from './users.ts';
 
-/** While the renter wants to cancel, that question is answered first. */
 const noCancelRequest = sql`${rentals.cancelRequest} is distinct from 'pending'`;
 
 export const adminRoutes = Router();
-adminRoutes.use(requireAdmin);
+adminRoutes.use(requireAdmin, recordAction);
 adminRoutes.use('/cars', adminCarRoutes);
 adminRoutes.use('/rentals', adminRentalRoutes);
 adminRoutes.use('/users', adminUserRoutes);
 adminRoutes.use('/chargers', adminChargerRoutes);
+adminRoutes.use('/settings', adminSettingsRoutes);
+adminRoutes.use('/actions', actionRoutes);
 adminRoutes.use(reviewRoutes);
 
-/** What waits for a decision, and the main numbers. */
 adminRoutes.get('/stats', async (_req, res) => {
   const { id } = currentUser(res);
   const [checks, listings, payouts, people, liveCars, out, myRequests, cancellations, finished] =
@@ -30,7 +32,7 @@ adminRoutes.get('/stats', async (_req, res) => {
       db.$count(verifications, eq(verifications.status, 'pending')),
       db.$count(cars, and(eq(cars.status, 'pending'), isNull(cars.deletedAt))),
       db.$count(withdrawals, eq(withdrawals.status, 'pending')),
-      db.$count(users, eq(users.role, 'user')),
+      db.$count(users, and(eq(users.role, 'user'), isNull(users.deletedAt))),
       db.$count(cars, and(eq(cars.status, 'approved'), eq(cars.paused, false))),
       db.$count(rentals, eq(rentals.status, 'active')),
       db

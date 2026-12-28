@@ -12,7 +12,6 @@ export type Db = PgDatabase<PgQueryResultHKT, typeof schema, ExtractTablesWithRe
 const options = { schema, casing: 'snake_case' } as const;
 const migrationsFolder = fileURLToPath(new URL('../../drizzle', import.meta.url));
 
-/** Real PostgreSQL when DATABASE_URL is set, otherwise the same engine embedded in this process. */
 async function connect(): Promise<{ db: Db; close: () => Promise<void> }> {
   if (config.DATABASE_URL) {
     const [{ drizzle }, { migrate }, { default: pg }] = await Promise.all([
@@ -20,7 +19,12 @@ async function connect(): Promise<{ db: Db; close: () => Promise<void> }> {
       import('drizzle-orm/node-postgres/migrator'),
       import('pg'),
     ]);
-    const pool = new pg.Pool({ connectionString: config.DATABASE_URL });
+    const pool = new pg.Pool({
+      connectionString: config.DATABASE_URL,
+      connectionTimeoutMillis: 10_000,
+      statement_timeout: 60_000,
+      idle_in_transaction_session_timeout: 60_000,
+    });
     pool.on('error', (error) => console.error('Database connection lost', error));
     const db = drizzle(pool, options);
     await migrate(db, { migrationsFolder });
@@ -35,7 +39,7 @@ async function connect(): Promise<{ db: Db; close: () => Promise<void> }> {
   const client = await PGlite.create(config.DATA_DIR || undefined);
   const db = drizzle(client, options);
   await migrate(db, { migrationsFolder });
-  return { db, close: () => client.close() };
+  return { db, close: () => client.query('select 1').then(() => client.close()) };
 }
 
 export const { db, close: closeDb } = await connect();

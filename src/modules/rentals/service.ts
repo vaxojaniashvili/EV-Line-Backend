@@ -1,27 +1,24 @@
-import { and, eq, gt, inArray, lt, ne, or, sql } from 'drizzle-orm';
+import { and, eq, gt, inArray, lt, ne, or } from 'drizzle-orm';
 
-import { config } from '../../config.ts';
 import { db, type Db } from '../../db/client.ts';
-import { cars, rentals, users, verifications, type FileMap } from '../../db/schema.ts';
+import { cars, type FileMap, type PriceTerms, rentals, users, verifications } from '../../db/schema.ts';
 import { ApiError, notFound } from '../../lib/errors.ts';
-import { calculatePrice, type ExtraId, OWNER_PLACE } from './pricing.ts';
+import { getBalance } from '../hosting/balance.ts';
+import { readSettings } from '../settings/store.ts';
+import { calculatePrice, nextDayPrice, OWNER_PLACE } from './pricing.ts';
 
-/**
- * pending -> confirmed -> active -> completed
- *         -> declined (by the owner)
- * pending or confirmed -> cancelled (the renter asks, the car's owner or an admin agrees)
- *
- * Every change that depends on other bookings first locks the car's row, so two people can never get
- * the same car for the same days.
- */
 export type Rental = typeof rentals.$inferSelect;
 export type NewRental = {
   carId: string;
   startOffset: number;
   days: number;
-  extras: ExtraId[];
+  extras: string[];
   pickupId?: string;
+  deliveryAddress?: string;
+  total: number;
 };
+
+export const settingsChanged = () => new ApiError(409, 'settings-changed');
 
 const DAY = 24 * 60 * 60 * 1000;
 const addDays = (date: Date, days: number) => new Date(date.getTime() + days * DAY);
@@ -44,7 +41,6 @@ async function findMyRental(id: string, renterId: string) {
   return rental;
 }
 
-/** A car that was not returned in time stays taken until it is back. */
 async function assertFree(tx: Db, carId: string, startsAt: Date, endsAt: Date, exceptId?: string) {
   const now = new Date();
   const stillOut = startsAt <= now ? eq(rentals.status, 'active') : undefined;
@@ -63,7 +59,6 @@ async function assertFree(tx: Db, carId: string, startsAt: Date, endsAt: Date, e
 
 export function createRental(renterId: string, input: NewRental) {
   return db.transaction(async (tx) => {
-    // Also makes two quick taps on "book" wait for each other.
     await tx.select({ id: users.id }).from(users).where(eq(users.id, renterId)).for('update');
     const [check] = await tx.select().from(verifications).where(eq(verifications.userId, renterId));
     if (check?.status !== 'approved') throw new ApiError(403, 'not-verified');
@@ -76,8 +71,25 @@ export function createRental(renterId: string, input: NewRental) {
     const car = await lockCar(tx, input.carId);
     if (car.status !== 'approved' || car.paused) throw notFound();
     if (car.ownerId === renterId) throw new ApiError(409, 'own-car');
+    const current = await readSettings(tx);
+    const { maxDays, startWithinDays } = current.booking;
+    const extras = current.extras.filter(({ id, active }) => active && input.extras.includes(id));
+    if (extras.length < input.extras.length || input.days > maxDays || input.startOffset >= startWithinDays)
+      throw settingsChanged();
     const pickupId = car.place ? OWNER_PLACE : input.pickupId;
     if (!pickupId) throw new ApiError(400, 'pickup-missing');
+    const pickup = current.pickupPoints.find(({ id }) => id === pickupId);
+    const allowed = pickup && (!car.pickupIds || car.pickupIds.includes(pickupId));
+    if (!car.place && !allowed) throw settingsChanged();
+    const wantsDelivery = extras.some(({ needsAddress }) => needsAddress);
+    if (wantsDelivery && (input.deliveryAddress ?? '').length < 3) throw new ApiError(400, 'address-missing');
+    const priceTerms: PriceTerms = {
+      pricePerDay: car.pricePerDay,
+      extras: extras.map(({ id, name, pricePerDay }) => ({ id, name, pricePerDay })),
+      discounts: current.discounts,
+    };
+    const price = calculatePrice(priceTerms, input.days);
+    if (price.total !== input.total) throw settingsChanged();
 
     const startsAt = addDays(new Date(), input.startOffset);
     const endsAt = addDays(startsAt, input.days);
@@ -90,11 +102,14 @@ export function createRental(renterId: string, input: NewRental) {
         startsAt,
         endsAt,
         days: input.days,
-        extras: input.extras,
+        extras: extras.map(({ id }) => id),
         pickupId,
         place: car.place,
-        ...calculatePrice(car.pricePerDay, input.days, input.extras),
-        commissionPercent: config.COMMISSION_PERCENT,
+        pickup: car.place ? null : pickup,
+        deliveryAddress: wantsDelivery ? input.deliveryAddress : null,
+        priceTerms,
+        ...price,
+        commissionPercent: current.commissionPercent,
       })
       .returning();
     return rental!;
@@ -110,7 +125,6 @@ export async function answerRental(id: string, ownerId: string, answer: 'confirm
     if (rental?.status !== 'pending') throw new ApiError(409, 'already-answered');
     if (rental.cancelRequest === 'pending') throw new ApiError(409, 'cancel-requested');
 
-    // Waiting for the owner must not use up paid time.
     const startsAt = new Date(Math.max(rental.startsAt.getTime(), Date.now()));
     const endsAt = addDays(startsAt, rental.days);
     if (answer === 'confirmed') await assertFree(tx, carId, startsAt, endsAt, id);
@@ -123,19 +137,25 @@ export async function answerRental(id: string, ownerId: string, answer: 'confirm
   });
 }
 
-/** The booking stays as it is until somebody agrees. A refused renter may ask again. */
-export async function requestCancel(id: string, renterId: string) {
+export async function cancelByRenter(id: string, renterId: string) {
   await findMyRental(id, renterId);
-  const [rental] = await db
-    .update(rentals)
-    .set({ cancelRequest: 'pending' })
-    .where(and(eq(rentals.id, id), inArray(rentals.status, ['pending', 'confirmed'])))
-    .returning();
-  if (!rental) throw new ApiError(409, 'cannot-cancel');
-  return rental;
+  return db.transaction(async (tx) => {
+    const [rental] = await tx.select().from(rentals).where(eq(rentals.id, id)).for('update');
+    if (rental?.status !== 'pending' && rental?.status !== 'confirmed')
+      throw new ApiError(409, 'cannot-cancel');
+    const [updated] = await tx
+      .update(rentals)
+      .set(
+        rental.status === 'pending'
+          ? { status: 'cancelled', cancelRequest: null }
+          : { cancelRequest: 'pending' },
+      )
+      .where(eq(rentals.id, id))
+      .returning();
+    return updated!;
+  });
 }
 
-/** Without `ownerId` an admin answers, who may do it for any car. */
 export async function answerCancel(id: string, answer: 'approved' | 'rejected', ownerId?: string) {
   const { carId } = await findRental(id);
   if (ownerId && !(await db.$count(cars, and(eq(cars.id, carId), eq(cars.ownerId, ownerId)))))
@@ -155,7 +175,6 @@ export async function answerCancel(id: string, answer: 'approved' | 'rejected', 
   return rental;
 }
 
-/** The renter sees it like an accepted wish to cancel. */
 export async function cancelByAdmin(id: string) {
   await findRental(id);
   const [rental] = await db
@@ -167,7 +186,6 @@ export async function cancelByAdmin(id: string) {
   return rental;
 }
 
-/** Ends the rental without the return photos and releases the owner's money. */
 export async function completeByAdmin(id: string) {
   await findRental(id);
   return returnCar(id, null);
@@ -180,19 +198,20 @@ export async function extendRental(id: string, renterId: string) {
     const [rental] = await tx.select().from(rentals).where(eq(rentals.id, id)).for('update');
     if (rental?.status !== 'confirmed' && rental?.status !== 'active')
       throw new ApiError(409, 'cannot-extend');
+    const { booking } = await readSettings(tx);
+    if (rental.days >= booking.maxDays) throw new ApiError(409, 'too-long');
     if (rental.cancelRequest === 'pending') throw new ApiError(409, 'cancel-requested');
     const endsAt = addDays(rental.endsAt, 1);
     await assertFree(tx, carId, rental.startsAt, endsAt, id);
     const [updated] = await tx
       .update(rentals)
-      .set({ endsAt, days: rental.days + 1, total: sql`${rentals.total} + ${rentals.dailyRate}` })
+      .set({ endsAt, days: rental.days + 1, total: rental.total + nextDayPrice(rental) })
       .where(eq(rentals.id, id))
       .returning();
     return updated!;
   });
 }
 
-/** Only stores the wish. Real doors need the telematics unit of the car. */
 export async function setLocked(id: string, renterId: string, locked: boolean) {
   await findMyRental(id, renterId);
   const [rental] = await db
@@ -204,7 +223,6 @@ export async function setLocked(id: string, renterId: string, locked: boolean) {
   return rental;
 }
 
-/** Checked before the photos are stored, and again inside `pickUp`. */
 export async function assertCanInspect(id: string, renterId: string, stage: 'pickup' | 'return') {
   const rental = await findMyRental(id, renterId);
   if (stage === 'return') {
@@ -225,7 +243,6 @@ export async function pickUp(id: string, renterId: string, pickupPhotos: FileMap
     if (out) throw new ApiError(409, 'car-busy');
     const [rental] = await tx
       .update(rentals)
-      // Taking the car also takes back a wish to cancel.
       .set({ status: 'active', pickedUpAt: new Date(), locked: false, pickupPhotos, cancelRequest: null })
       .where(and(eq(rentals.id, id), eq(rentals.status, 'confirmed')))
       .returning();
@@ -242,4 +259,22 @@ export async function returnCar(id: string, returnPhotos: FileMap | null) {
     .returning();
   if (!rental) throw new ApiError(409, 'not-picked-up');
   return rental;
+}
+
+export async function setPaid(id: string, paid: boolean) {
+  const { carId } = await findRental(id);
+  return db.transaction(async (tx) => {
+    const { ownerId } = await lockCar(tx, carId);
+    await tx.select({ id: users.id }).from(users).where(eq(users.id, ownerId)).for('update');
+    const [rental] = await tx.select().from(rentals).where(eq(rentals.id, id)).for('update');
+    const allowed = ['confirmed', 'active', 'completed', ...(paid ? [] : ['cancelled'])];
+    if (!rental || !allowed.includes(rental.status)) throw new ApiError(409, 'cannot-pay');
+    const [updated] = await tx
+      .update(rentals)
+      .set({ paidAmount: paid ? rental.total : 0 })
+      .where(eq(rentals.id, id))
+      .returning();
+    if (!paid && (await getBalance(ownerId, tx)).available < 0) throw new ApiError(409, 'already-withdrawn');
+    return updated!;
+  });
 }

@@ -18,44 +18,60 @@ import { currentUser } from '../../lib/session.ts';
 import { idParams } from '../../lib/validation.ts';
 import type { CarRow } from '../cars.ts';
 import { carFields } from '../hosting/car-fields.ts';
+import { readSettings } from '../settings/store.ts';
 import { contains, hasPhone, listQuery, PAGE_SIZE, person } from './shared.ts';
 
 const PHOTO_SLOTS = ['front', 'back', 'side', 'interior'];
-const FEATURES = [
-  'fastCharge',
-  'autopilot',
-  'camera',
-  'panorama',
-  'heatedSeats',
-  'awd',
-  'carplay',
-  'climate',
-];
+const BUILT_IN = ['electric', 'suv', 'sedan'];
 
 const optionalNumber = (schema: z.ZodNumber) => schema.nullish().transform((value) => value ?? null);
-/** What an admin can write about any car. The owner's handover place is not touched here. */
 const carSchema = z
   .object({
     ...carFields,
     body: z.enum(['suv', 'sedan', 'other']),
-    premium: z.boolean(),
+    categories: z.array(z.string().max(40)).max(20),
+    pickupIds: z.array(z.string().max(40)).max(50),
+    place: z
+      .object({
+        latitude: z.number().min(-90).max(90),
+        longitude: z.number().min(-180).max(180),
+        address: z.string().trim().min(3).max(120),
+      })
+      .nullable(),
     acceleration: optionalNumber(z.number().min(1).max(30)),
     horsepower: optionalNumber(z.number().int().min(20).max(2500)),
-    features: z.array(z.enum(FEATURES)),
+    features: z.array(z.string().max(40)).max(60),
     description: z.object({
       ka: z.string().trim().max(500),
       en: z.string().trim().max(500),
       ru: z.string().trim().max(500),
     }),
   })
-  .transform(({ body, premium, ...rest }) => ({
+  .transform(({ body, categories, ...rest }) => ({
     ...rest,
     categories: [
       ...(rest.fuel === 'electric' ? ['electric'] : []),
       ...(body === 'other' ? [] : [body]),
-      ...(premium ? ['premium'] : []),
+      ...categories,
     ],
   }));
+
+async function readCar(data: unknown) {
+  const { pickupIds, ...details } = carSchema.parse(data);
+  const { features, categories, pickupPoints } = await readSettings();
+  const known = (list: { id: string }[], ids: string[]) =>
+    ids.filter((id) => list.some((item) => item.id === id));
+  const points = known(pickupPoints, pickupIds);
+  if (!details.place && !points.length) throw new ApiError(400, 'pickup-missing');
+  return {
+    ...details,
+    features: known(features, details.features),
+    categories: details.categories.filter(
+      (id) => BUILT_IN.includes(id) || categories.some((category) => category.id === id),
+    ),
+    pickupIds: points.length && points.length < pickupPoints.length ? points : null,
+  };
+}
 
 const plateTaken = (error: unknown) => {
   throw isUniqueViolation(error) ? new ApiError(409, 'plate-taken') : error;
@@ -107,7 +123,6 @@ const adminCarDto = ({ car, ...rest }: Awaited<ReturnType<typeof selectCars>>[nu
 
 export const adminCarRoutes = Router();
 
-/** Waiting cars come first, the oldest of them on top. */
 adminCarRoutes.get('/', async (req, res) => {
   const { q, page, status, owner, ownerId, fuel } = listQuery
     .extend({
@@ -149,11 +164,10 @@ adminCarRoutes.get('/:id', async (req, res) => {
   res.json(adminCarDto(row));
 });
 
-/** A company car. It needs no review and is handed over at the pickup points. */
 adminCarRoutes.post('/', acceptPhotos(PHOTO_SLOTS), async (req, res) => {
   const { id: ownerId } = currentUser(res);
   const upload = readUpload(req);
-  const details = carSchema.parse(upload.data);
+  const details = await readCar(upload.data);
   const files = pickPhotos(upload.photos, ['front'], PHOTO_SLOTS.slice(1));
   const car = await withSavedPhotos(ownerId, files, false, async (photos) => {
     const [row] = await db
@@ -167,11 +181,10 @@ adminCarRoutes.post('/', acceptPhotos(PHOTO_SLOTS), async (req, res) => {
   res.status(201).json({ id: car.id });
 });
 
-/** Photos that are not sent stay as they were. */
 adminCarRoutes.put('/:id', acceptPhotos(PHOTO_SLOTS), async (req, res) => {
   const before = await findCar(idParams.parse(req.params).id);
   const upload = readUpload(req);
-  const details = carSchema.parse(upload.data);
+  const details = await readCar(upload.data);
   const files = pickPhotos(upload.photos, [], PHOTO_SLOTS);
   const car = await withSavedPhotos(before.ownerId, files, false, async (ids) => {
     const [row] = await db
@@ -188,7 +201,6 @@ adminCarRoutes.put('/:id', acceptPhotos(PHOTO_SLOTS), async (req, res) => {
   res.status(204).end();
 });
 
-/** Hides or shows the car, or moves it to the top of the dashboard. */
 adminCarRoutes.patch('/:id', async (req, res) => {
   const { id } = await findCar(idParams.parse(req.params).id);
   const values = z
@@ -196,20 +208,19 @@ adminCarRoutes.patch('/:id', async (req, res) => {
     .partial()
     .refine((changes) => Object.keys(changes).length > 0)
     .parse(req.body);
-  const [car] = await db.update(cars).set(values).where(eq(cars.id, id)).returning();
+  const [car] = await db
+    .update(cars)
+    .set({ ...values, ...(values.featured && { featuredAt: new Date() }) })
+    .where(eq(cars.id, id))
+    .returning();
   if (!car) throw notFound();
   announce(car);
   res.status(204).end();
 });
 
-/**
- * A car that was never booked disappears completely. Otherwise the row stays hidden, because the
- * renter's history and the owner's earnings refer to it.
- */
 adminCarRoutes.delete('/:id', async (req, res) => {
   const { id } = idParams.parse(req.params);
   const { car, gone } = await db.transaction(async (tx) => {
-    // Booking locks the same row, so nobody can book the car meanwhile.
     const [found] = await tx
       .select()
       .from(cars)

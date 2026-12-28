@@ -22,6 +22,20 @@
       "when": 1798380684608,
       "tag": "0002_admin_control",
       "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "7",
+      "when": 1798449455163,
+      "tag": "0003_security",
+      "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1798452762717,
+      "tag": "0004_settings",
+      "breakpoints": true
     }
   ]
 }

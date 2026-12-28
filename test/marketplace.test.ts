@@ -37,10 +37,10 @@ test('from adding a car to taking the money out', async () => {
   assert.ok(!('documents' in car.body) && !('ownerId' in car.body));
   assert.equal((await call('GET', `/cars/${id}`)).body.isMine, false);
 
-  // 7 days at 100 with 10% off, plus 25 a day for insurance.
-  const rental = await book(renter.token, id, { days: 7, total: 1 });
+  assert.equal((await book(renter.token, id, { days: 7, total: 1 })).code, 'settings-changed');
+  const rental = await book(renter.token, id, { days: 7 });
   assert.equal(rental.body.total, 805);
-  assert.equal(rental.body.pickupId, 'owner');
+  assert.equal(rental.body.pickup, null);
   assert.equal((await inspect(renter.token, rental.body.id, 'pickup')).code, 'not-confirmed');
   assert.equal(
     (await answer(renter.token, rental.body.id, 'confirmed')).status,
@@ -72,6 +72,8 @@ test('from adding a car to taking the money out', async () => {
   assert.equal((await balance()).held, 684);
   assert.equal((await withdraw(1)).code, 'not-enough-money');
   assert.equal((await inspect(renter.token, rental.body.id, 'return')).body.status, 'completed');
+  assert.equal((await balance()).available, 0, 'not paid yet');
+  await h.pay(admin.token, rental.body.id);
   assert.equal((await balance()).available, 684);
 
   assert.equal((await withdraw(10, 'GE00NB0000000101904917')).code, 'invalid-iban');
@@ -79,6 +81,7 @@ test('from adding a car to taking the money out', async () => {
   const both = await Promise.all([withdraw(600), withdraw(600)]);
   assert.deepEqual(both.map((r) => r.status).sort(), [201, 409], 'the same money is not paid twice');
   assert.equal((await balance()).available, 84);
+  assert.equal((await h.pay(admin.token, rental.body.id, false)).code, 'already-withdrawn');
   const [first] = (await balance()).withdrawals;
   assert.ok(!JSON.stringify(first).includes(IBAN) && first.ibanLast4 === '4917');
   await call('POST', `/admin/withdrawals/${first.id}`, admin.token, { status: 'rejected' });
@@ -93,7 +96,7 @@ test('who may book', async () => {
     .insert(schema.verifications)
     .values({ userId: owner.id, status: 'approved', identity: 'idCard', photos: {} });
   assert.equal((await book(owner.token, carId)).code, 'own-car');
-  assert.equal((await book(renter.token, carId, { days: 31 })).code, 'invalid-input');
+  assert.equal((await book(renter.token, carId, { days: 31 })).code, 'settings-changed');
   const twice = await Promise.all([book(renter.token, carId), book(renter.token, carId)]);
   assert.deepEqual(twice.map((r) => r.status).sort(), [201, 409], 'a double tap books once');
 });
@@ -146,7 +149,7 @@ test('pickup only during the rental, and a late car stays taken', async () => {
   assert.equal((await book(next.token, carId)).status, 201);
 });
 
-test('a booking is cancelled only when the owner or an admin agrees, and strangers cannot touch a booking', async () => {
+test('a confirmed booking is cancelled only when the owner or an admin agrees, and strangers cannot touch a booking', async () => {
   const { owner, renter, carId } = await setup();
   const { id } = (await book(renter.token, carId)).body;
   await answer(owner.token, id, 'confirmed');
@@ -183,20 +186,45 @@ test('a booking is cancelled only when the owner or an admin agrees, and strange
   assert.equal((await call('GET', '/rentals', renter.token)).body[0].car.id, carId);
 });
 
-test('an unanswered booking also needs a yes to be cancelled, and pickup takes the wish back', async () => {
+test('an unanswered booking is cancelled at once, without asking anybody', async () => {
   const { owner, renter, carId } = await setup();
   const { id } = (await book(renter.token, carId)).body;
-  const ask = () => call('POST', `/rentals/${id}/cancel`, renter.token);
-  const decide = (status: string) =>
-    call('POST', `/hosting/requests/${id}/cancellation`, owner.token, { status });
-  assert.equal((await ask()).body.status, 'pending');
-  assert.equal((await answer(owner.token, id, 'confirmed')).code, 'cancel-requested');
-  await decide('rejected');
-  assert.equal((await answer(owner.token, id, 'confirmed')).status, 200);
-  await ask();
+  const { body } = await call('POST', `/rentals/${id}/cancel`, renter.token);
+  assert.deepEqual([body.status, body.cancelRequest], ['cancelled', null]);
+  assert.equal((await answer(owner.token, id, 'confirmed')).code, 'already-answered');
+  assert.equal((await call('POST', `/rentals/${id}/cancel`, renter.token)).code, 'cannot-cancel');
+  const [request] = (await call('GET', '/hosting/requests', owner.token)).body;
+  assert.equal(request.status, 'cancelled');
+  assert.equal((await book(renter.token, carId)).status, 201, 'the renter can book again');
+});
+
+test('a yes and a cancellation at the same moment never lose each other', async () => {
+  const { owner, renter, carId } = await setup();
+  for (let round = 0; round < 5; round += 1) {
+    const { id } = (await book(renter.token, carId)).body;
+    const cancel = () => call('POST', `/rentals/${id}/cancel`, renter.token);
+    const [yes, cancelled] = await Promise.all([answer(owner.token, id, 'confirmed'), cancel()]);
+    const { status, cancelRequest } = cancelled.body;
+    assert.deepEqual(
+      [status, cancelRequest],
+      yes.status === 200 ? ['confirmed', 'pending'] : ['cancelled', null],
+    );
+    if (yes.status === 200)
+      await call('POST', `/hosting/requests/${id}/cancellation`, owner.token, { status: 'approved' });
+  }
+});
+
+test('pickup takes the wish to cancel back', async () => {
+  const { owner, renter, carId } = await setup();
+  const { id } = (await book(renter.token, carId)).body;
+  await answer(owner.token, id, 'confirmed');
+  await call('POST', `/rentals/${id}/cancel`, renter.token);
   const picked = await inspect(renter.token, id, 'pickup');
   assert.deepEqual([picked.body.status, picked.body.cancelRequest], ['active', null]);
-  assert.equal((await decide('approved')).code, 'already-answered');
+  const late = await call('POST', `/hosting/requests/${id}/cancellation`, owner.token, {
+    status: 'approved',
+  });
+  assert.equal(late.code, 'already-answered');
 });
 
 test('a rejected car can be corrected, a published one only paused', async () => {
@@ -229,4 +257,31 @@ test('favourites', async () => {
   assert.deepEqual((await call('GET', '/me/favorites', renter.token)).body, [carId]);
   await call('DELETE', `/me/favorites/${carId}`, renter.token);
   assert.deepEqual((await call('GET', '/me/favorites', renter.token)).body, []);
+});
+
+test('guests do not learn the plate or where a car stands', async () => {
+  const [owner, renter, admin] = [await h.newUser(), await h.verifiedUser(), await h.newAdmin()];
+  const id = await h.publishedCar(owner.token, admin.token);
+  const seen = async (token?: string) => (await h.call('GET', `/cars/${id}`, token)).body;
+  const [guest, person] = [await seen(), await seen(renter.token)];
+  assert.deepEqual([guest.plate, guest.place, person.plate], [undefined, undefined, undefined]);
+  assert.equal(person.place.address, 'Vake, Tbilisi');
+  await h.book(renter.token, id);
+  assert.ok((await h.call('GET', '/rentals', renter.token)).body[0].car.plate);
+});
+
+test('a booking cannot grow past the longest one', async () => {
+  const [owner, renter, admin] = [await h.newUser(), await h.verifiedUser(), await h.newAdmin()];
+  const { body } = await h.book(renter.token, await h.publishedCar(owner.token, admin.token), { days: 29 });
+  await h.answer(owner.token, body.id, 'confirmed');
+  const extend = () => h.call('POST', `/rentals/${body.id}/extend`, renter.token);
+  assert.equal((await extend()).body.days, 30);
+  assert.equal((await extend()).code, 'too-long');
+});
+
+test('nobody fills the review list alone', async () => {
+  const { token } = await h.newUser();
+  const add = () => h.call('POST', '/hosting/listings', token, h.form(h.LISTING_FILES, h.listing()));
+  for (let i = 0; i < 10; i++) assert.equal((await add()).status, 201);
+  assert.equal((await add()).code, 'too-many-listings');
 });

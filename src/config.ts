@@ -10,20 +10,20 @@ const list = z
       .filter(Boolean),
   );
 
+export const isLocal = (url: string) => !url || /[@/](localhost|127\.0\.0\.1|\[::1\])[:/]/.test(url);
+
 const schema = z
   .object({
     NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
     PORT: z.coerce.number().int().default(4000),
     DATABASE_URL: z.string().default(''),
-    /** Folder of the embedded database. Empty keeps it in memory, which the tests use. */
     DATA_DIR: z.string().default('.data/db'),
     STORAGE_DIR: z.string().default('.data/files'),
     COMMISSION_PERCENT: z.coerce.number().int().min(0).max(100).default(15),
     OTP_FIXED_CODE: z
       .string()
-      .regex(/^(\d{4})?$/)
+      .regex(/^(\d{6})?$/)
       .optional(),
-    /** Adds demo accounts, cars and stations on start. The embedded database always gets them. */
     SEED_DEMO: z.stringbool().default(false),
     TRUST_PROXY: z.coerce.number().int().min(0).default(0),
     CORS_ORIGINS: list,
@@ -36,7 +36,14 @@ const schema = z
   })
   .refine((env) => env.NODE_ENV !== 'production' || env.DATABASE_URL, {
     message: 'DATABASE_URL is required in production',
-  });
+  })
+  .refine(
+    (env) =>
+      env.NODE_ENV !== 'production' || isLocal(env.DATABASE_URL) || /[?&]sslmode=/.test(env.DATABASE_URL),
+    {
+      message: 'DATABASE_URL must end with ?sslmode=verify-full, or the data travels unprotected',
+    },
+  );
 
 const parsed = schema.safeParse(process.env);
 if (!parsed.success) {

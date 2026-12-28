@@ -9,20 +9,36 @@ import { live } from '../../lib/live.ts';
 import { currentUser, requireUser } from '../../lib/session.ts';
 import { idParams } from '../../lib/validation.ts';
 import { carDto } from '../cars.ts';
-import { EXTRA_IDS, MAX_DAYS, PICKUP_IDS } from './pricing.ts';
+import { DEFAULT_SETTINGS } from '../settings/defaults.ts';
+import { nextDayPrice } from './pricing.ts';
 import * as service from './service.ts';
 
 const INSPECTION_SLOTS = ['front', 'back', 'left', 'right', 'dashboard'];
 
 const newRentalSchema = z.object({
   carId: z.uuid(),
-  startOffset: z.number().int().min(0).max(30),
-  days: z.number().int().min(1).max(MAX_DAYS),
-  extras: z.array(z.enum(EXTRA_IDS)).transform((list) => [...new Set(list)]),
-  pickupId: z.enum(PICKUP_IDS).optional(),
+  startOffset: z.number().int().min(0).max(90),
+  days: z.number().int().min(1).max(365),
+  extras: z
+    .array(z.string().max(40))
+    .max(20)
+    .transform((list) => [...new Set(list)]),
+  pickupId: z.string().max(40).optional(),
+  deliveryAddress: z.string().trim().max(200).optional(),
+  total: z.number().int(),
 });
 
-/** Same field names as the app's `Rental`, with times in milliseconds. */
+const same = (text: string) => ({ ka: text, en: text, ru: text });
+export const extrasOf = ({ priceTerms, extras }: service.Rental) =>
+  extras.map(
+    (id) =>
+      priceTerms?.extras.find((extra) => extra.id === id)?.name ??
+      DEFAULT_SETTINGS.extras.find((extra) => extra.id === id)?.name ??
+      same(id),
+  );
+export const pickupOf = ({ pickup, pickupId }: service.Rental) =>
+  pickup ?? DEFAULT_SETTINGS.pickupPoints.find(({ id }) => id === pickupId) ?? null;
+
 const rentalDto = (rental: service.Rental) => ({
   id: rental.id,
   carId: rental.carId,
@@ -30,10 +46,11 @@ const rentalDto = (rental: service.Rental) => ({
   startsAt: rental.startsAt.getTime(),
   endsAt: rental.endsAt.getTime(),
   days: rental.days,
-  extras: rental.extras,
+  extras: extrasOf(rental),
   total: rental.total,
-  dailyRate: rental.dailyRate,
-  pickupId: rental.pickupId,
+  nextDayPrice: nextDayPrice(rental),
+  deliveryAddress: rental.deliveryAddress,
+  pickup: pickupOf(rental),
   place: rental.place ?? undefined,
   locked: rental.locked,
   pickedUpAt: rental.pickedUpAt?.getTime() ?? null,
@@ -41,7 +58,6 @@ const rentalDto = (rental: service.Rental) => ({
   cancelRequest: rental.cancelRequest,
 });
 
-/** A booking changes something for the renter, the car's owner and the admins. */
 export async function announceRental({ renterId, carId }: service.Rental) {
   const [car] = await db.select({ ownerId: cars.ownerId }).from(cars).where(eq(cars.id, carId));
   live.tell(renterId, 'rentals');
@@ -52,7 +68,6 @@ export async function announceRental({ renterId, carId }: service.Rental) {
 export const rentalRoutes = Router();
 rentalRoutes.use(requireUser);
 
-/** Newest first. The car comes along because it may no longer be in the public list. */
 rentalRoutes.get('/', async (_req, res) => {
   const { id } = currentUser(res);
   const rows = await db
@@ -61,7 +76,9 @@ rentalRoutes.get('/', async (_req, res) => {
     .innerJoin(cars, eq(cars.id, rentals.carId))
     .where(eq(rentals.renterId, id))
     .orderBy(desc(rentals.createdAt));
-  res.json(rows.map(({ rental, car }) => ({ ...rentalDto(rental), car: carDto(car, id) })));
+  res.json(
+    rows.map(({ rental, car }) => ({ ...rentalDto(rental), car: carDto(car, id, { withPlate: true }) })),
+  );
 });
 
 rentalRoutes.post('/', async (req, res) => {
@@ -70,9 +87,8 @@ rentalRoutes.post('/', async (req, res) => {
   res.status(201).json(rentalDto(rental));
 });
 
-/** Only asks. The car's owner or an admin decides. */
 rentalRoutes.post('/:id/cancel', async (req, res) => {
-  const rental = await service.requestCancel(idParams.parse(req.params).id, currentUser(res).id);
+  const rental = await service.cancelByRenter(idParams.parse(req.params).id, currentUser(res).id);
   await announceRental(rental);
   res.json(rentalDto(rental));
 });
@@ -90,7 +106,6 @@ rentalRoutes.put('/:id/lock', async (req, res) => {
   res.json(rentalDto(rental));
 });
 
-/** The five photos are what starts and ends a rental. */
 rentalRoutes.post('/:id/inspections/:stage', acceptPhotos(INSPECTION_SLOTS), async (req, res) => {
   const { id, stage } = idParams.extend({ stage: z.enum(['pickup', 'return']) }).parse(req.params);
   const user = currentUser(res);

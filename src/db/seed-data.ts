@@ -6,14 +6,13 @@ import { hashPassword } from '../lib/crypto.ts';
 import { withSavedPhotos } from '../lib/files.ts';
 import { db } from './client.ts';
 import { DEMO_CARS, DEMO_CHARGERS } from './demo-data.ts';
-import { cars, chargers, users, verifications } from './schema.ts';
+import { cars, chargers, sessions, users, verifications } from './schema.ts';
 
 export const DEMO_ADMIN = { name: 'EV Line', phone: '500000001', password: 'admin123' };
 export const DEMO_USER = { name: 'ნინო ბერიძე', phone: '555123456', password: '123456' };
 
 type Account = { name: string; phone: string; password: string };
 
-/** Keeps the password of an account that already exists. */
 export async function ensureUser({ password, ...values }: Account, role: 'user' | 'admin') {
   const [user] = await db
     .insert(users)
@@ -23,11 +22,18 @@ export async function ensureUser({ password, ...values }: Account, role: 'user' 
   return user!;
 }
 
-/** The made-up charging sessions end after some minutes. Each start begins them again, so some stay busy. */
+export async function setAdmin(account: Account) {
+  const { id } = await ensureUser(account, 'admin');
+  await db
+    .update(users)
+    .set({ passwordHash: await hashPassword(account.password) })
+    .where(eq(users.id, id));
+  await db.delete(sessions).where(eq(sessions.userId, id));
+}
+
 export async function restartDemoSessions() {
   for (const { id, connectors } of DEMO_CHARGERS) {
     const [saved] = await db.select().from(chargers).where(eq(chargers.id, id));
-    // Stations that an admin has changed keep their connectors.
     const same =
       saved?.connectors.map(({ type }) => type).join() === connectors.map(({ type }) => type).join();
     const ended =
@@ -36,7 +42,6 @@ export async function restartDemoSessions() {
   }
 }
 
-/** Accounts, cars and stations to develop with. Added once, and later changes to them stay. */
 export async function seedDemo() {
   if (await db.$count(users, eq(users.phone, DEMO_ADMIN.phone))) return restartDemoSessions();
   const user = await ensureUser(DEMO_USER, 'user');

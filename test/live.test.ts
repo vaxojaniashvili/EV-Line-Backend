@@ -4,7 +4,6 @@ import { test } from 'node:test';
 import * as h from './helpers.ts';
 import { call } from './helpers.ts';
 
-/** Connects like the app does and remembers the news. */
 async function connect(token: string | null) {
   const socket = new WebSocket(`${h.base.replace('http', 'ws')}/v1/live`);
   const news: string[] = [];
@@ -17,7 +16,6 @@ async function connect(token: string | null) {
     });
     socket.addEventListener('close', () => resolve());
   });
-  /** What arrived since the last call. */
   const take = async () => {
     await new Promise((resolve) => setTimeout(resolve, 60));
     return [...new Set(news.splice(0))].sort();
@@ -30,7 +28,10 @@ test('an admin decision reaches the person at once, and nobody else', async () =
   const [mine, others, guest, panel] = await Promise.all(
     [user.token, other.token, null, admin.token].map(connect),
   );
-  const documents = h.form(['licenseFront', 'licenseBack', 'passportPage'], { identity: 'passport' });
+  const documents = h.form(['licenseFront', 'licenseBack', 'passportPage'], {
+    identity: 'passport',
+    rules: { minAge: 21, minExperience: 1 },
+  });
   assert.equal((await call('POST', '/me/verification', user.token, documents)).status, 201);
   assert.deepEqual(await panel!.take(), ['admin']);
   await mine!.take();
@@ -62,7 +63,27 @@ test('a dead token is refused, and a password change disconnects', async () => {
   const { closed } = await connect(token);
   await h.skipCodeWait(phone);
   await call('POST', '/auth/password/code', undefined, { phone });
-  const { body } = await call('POST', '/auth/password/verify', undefined, { phone, code: '1234' });
-  await call('POST', '/auth/password/reset', undefined, { resetToken: body.resetToken, password: 'secret2' });
+  const { body } = await call('POST', '/auth/password/verify', undefined, { phone, code: '123456' });
+  await call('POST', '/auth/password/reset', undefined, {
+    resetToken: body.resetToken,
+    password: 'secret234',
+  });
   assert.equal(await closed, 4401);
+});
+
+test('signing out closes the socket of that phone only', async () => {
+  const { phone, token } = await h.newUser();
+  const second = await call('POST', '/auth/login', undefined, { phone, password: 'secret123' });
+  const [first, other] = [await connect(token), await connect(second.body.token)];
+  await call('POST', '/auth/logout', token);
+  assert.equal(await first.closed, 4401);
+  assert.equal(other.socket.readyState, WebSocket.OPEN);
+});
+
+test('one person cannot open sockets without end', async () => {
+  const { token } = await h.newUser();
+  const all = [];
+  for (let i = 0; i < 21; i++) all.push(await connect(token));
+  assert.equal(await all.at(-1)!.closed, 1013);
+  assert.equal(all[0]!.socket.readyState, WebSocket.OPEN);
 });

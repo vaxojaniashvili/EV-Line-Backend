@@ -7,7 +7,7 @@ import { cars, rentals, sessions, users, verifications } from '../../db/schema.t
 import { ApiError, notFound } from '../../lib/errors.ts';
 import { fileUrl, fileUrls } from '../../lib/files.ts';
 import { live } from '../../lib/live.ts';
-import { idParams } from '../../lib/validation.ts';
+import { idParams, nameSchema } from '../../lib/validation.ts';
 import { getBalance } from '../hosting/balance.ts';
 import { contains, hasPhone, listQuery, PAGE_SIZE, person } from './shared.ts';
 
@@ -34,10 +34,10 @@ const row = {
 
 export const adminUserRoutes = Router();
 
-/** Newest first. */
 adminUserRoutes.get('/', async (req, res) => {
   const { q, page, status } = listQuery.extend({ status: z.enum(STATUSES).optional() }).parse(req.query);
   const where = and(
+    isNull(users.deletedAt),
     status && byStatus[status](),
     q ? or(contains(users.name, q), hasPhone(users.phone, q)) : undefined,
   );
@@ -65,7 +65,7 @@ adminUserRoutes.get('/:id', async (req, res) => {
     .select({ user: row, avatarFileId: users.avatarFileId, check: verifications })
     .from(users)
     .leftJoin(verifications, eq(verifications.userId, users.id))
-    .where(eq(users.id, id));
+    .where(and(eq(users.id, id), isNull(users.deletedAt)));
   if (!found) throw notFound();
   const { available, held } = await getBalance(id);
   res.json({
@@ -76,7 +76,20 @@ adminUserRoutes.get('/:id', async (req, res) => {
   });
 });
 
-/** A blocked person is signed out everywhere, and their cars leave the app. Bookings stay as they are. */
+adminUserRoutes.patch('/:id', async (req, res) => {
+  const { id } = idParams.parse(req.params);
+  const { name } = z.object({ name: nameSchema }).parse(req.body);
+  const rows = await db
+    .update(users)
+    .set({ name })
+    .where(and(eq(users.id, id), isNull(users.deletedAt)))
+    .returning();
+  if (!rows.length) throw notFound();
+  live.tell(id, 'me');
+  live.tellAdmins();
+  res.status(204).end();
+});
+
 adminUserRoutes.post('/:id/block', async (req, res) => {
   const { id } = idParams.parse(req.params);
   const { blocked } = z.object({ blocked: z.boolean() }).parse(req.body);
@@ -84,10 +97,9 @@ adminUserRoutes.post('/:id/block', async (req, res) => {
     const [user] = await tx
       .update(users)
       .set({ blockedAt: blocked ? new Date() : null })
-      .where(eq(users.id, id))
+      .where(and(eq(users.id, id), isNull(users.deletedAt)))
       .returning();
     if (!user) throw notFound();
-    // Otherwise admins could lock everybody out of the panel.
     if (user.role === 'admin') throw new ApiError(409, 'cannot-block-admin');
     if (!blocked) return;
     await tx.delete(sessions).where(eq(sessions.userId, id));

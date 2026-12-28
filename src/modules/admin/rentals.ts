@@ -10,8 +10,8 @@ import { fileUrls } from '../../lib/files.ts';
 import { currentUser } from '../../lib/session.ts';
 import { idParams } from '../../lib/validation.ts';
 import { ownerEarning } from '../rentals/pricing.ts';
-import { announceRental } from '../rentals/routes.ts';
-import { answerCancel, cancelByAdmin, completeByAdmin } from '../rentals/service.ts';
+import { announceRental, extrasOf, pickupOf } from '../rentals/routes.ts';
+import { answerCancel, cancelByAdmin, completeByAdmin, setPaid } from '../rentals/service.ts';
 import { contains, hasPhone, listQuery, PAGE_SIZE, person } from './shared.ts';
 
 const CANCEL_REQUESTED = 'cancelRequested';
@@ -36,14 +36,14 @@ const rentalDto = (row: Awaited<ReturnType<typeof selectRentals>>[number], admin
   const isCompany = ownerRole === 'admin';
   return {
     ...rental,
+    extras: extrasOf(rental),
+    pickup: pickupOf(rental),
     ...people,
     isCompany,
     car: { ...car, photos: fileUrls(car.photos) },
-    // The company takes no share from itself.
     commission: isCompany ? 0 : rental.total - ownerEarning(rental.total, rental.commissionPercent),
     pickupPhotos: fileUrls(rental.pickupPhotos ?? {}),
     returnPhotos: fileUrls(rental.returnPhotos ?? {}),
-    // While the renter wants to cancel, that question is answered first.
     canAnswer:
       rental.status === 'pending' && rental.cancelRequest !== 'pending' && people.owner.id === adminId,
   };
@@ -51,7 +51,6 @@ const rentalDto = (row: Awaited<ReturnType<typeof selectRentals>>[number], admin
 
 export const adminRentalRoutes = Router();
 
-/** All bookings, newest first. `userId` finds a person's bookings, both as the renter and as the owner. */
 adminRentalRoutes.get('/', async (req, res) => {
   const { q, page, status, carId, userId } = listQuery
     .extend({
@@ -99,21 +98,24 @@ adminRentalRoutes.get('/:id', async (req, res) => {
   res.json(rentalDto(row, currentUser(res).id));
 });
 
-/** The renter wants to cancel. The car's owner can answer this too. */
 adminRentalRoutes.post('/:id/cancellation', async (req, res) => {
   const { status } = z.object({ status: z.enum(['approved', 'rejected']) }).parse(req.body);
   await announceRental(await answerCancel(idParams.parse(req.params).id, status));
   res.status(204).end();
 });
 
-/** Without a wish from the renter, for example when the car broke down. */
 adminRentalRoutes.post('/:id/cancel', async (req, res) => {
   await announceRental(await cancelByAdmin(idParams.parse(req.params).id));
   res.status(204).end();
 });
 
-/** The car is back, but the renter did not send the photos. */
 adminRentalRoutes.post('/:id/complete', async (req, res) => {
   await announceRental(await completeByAdmin(idParams.parse(req.params).id));
+  res.status(204).end();
+});
+
+adminRentalRoutes.post('/:id/paid', async (req, res) => {
+  const { paid } = z.object({ paid: z.boolean() }).parse(req.body);
+  await announceRental(await setPaid(idParams.parse(req.params).id, paid));
   res.status(204).end();
 });

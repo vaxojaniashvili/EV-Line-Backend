@@ -10,7 +10,6 @@ import { filePath } from '../lib/files.ts';
 import { optionalUser, type User } from '../lib/session.ts';
 import { idParams } from '../lib/validation.ts';
 
-/** Pickup and return photos are also shown to the car's owner. */
 const isInspectionOfMyCar = (fileId: string, userId: string) =>
   db
     .select({ id: rentals.id })
@@ -39,7 +38,6 @@ export const fileRoutes = Router();
 fileRoutes.get('/:id', async (req, res) => {
   const { id } = idParams.parse(req.params);
   const [file] = await db.select().from(files).where(eq(files.id, id));
-  // "Not found" also for forbidden files, so nobody learns that they exist.
   if (!file || !(await mayOpen(file, optionalUser(res)))) throw notFound();
   const { dir, base } = path.parse(filePath(id));
   res.set('Cache-Control', file.isPrivate ? 'private, no-store' : 'public, max-age=31536000, immutable');
