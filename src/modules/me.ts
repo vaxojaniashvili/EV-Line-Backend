@@ -3,7 +3,16 @@ import { Router } from 'express';
 import { z } from 'zod';
 
 import { db } from '../db/client.ts';
-import { cars, favorites, passwordResets, rentals, sessions, users, verifications } from '../db/schema.ts';
+import {
+  cars,
+  favorites,
+  fines,
+  passwordResets,
+  rentals,
+  sessions,
+  users,
+  verifications,
+} from '../db/schema.ts';
 import { ApiError, isUniqueViolation, notFound } from '../lib/errors.ts';
 import { acceptPhotos, deleteFiles, fileUrl, pickPhotos, readUpload, withSavedPhotos } from '../lib/files.ts';
 import { live } from '../lib/live.ts';
@@ -169,6 +178,8 @@ meRoutes.delete('/', limitRequests(15 * MINUTE, 10), async (req, res) => {
     const waiting = withdrawals.some(({ status }) => status === 'pending');
     const { minWithdrawal } = await readSettings(tx);
     if (available >= minWithdrawal || held > 0 || waiting) throw new ApiError(409, 'account-has-money');
+    const unpaidFines = and(eq(fines.driverId, user.id), isNull(fines.paidAt), isNull(fines.cancelledAt));
+    if (available < 0 || (await tx.$count(fines, unpaidFines))) throw new ApiError(409, 'account-has-debt');
 
     const [check] = await tx.delete(verifications).where(eq(verifications.userId, user.id)).returning();
     for (const { id } of mine) {

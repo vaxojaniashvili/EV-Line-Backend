@@ -1,7 +1,15 @@
-import { and, eq, gt, inArray, lt, ne, or } from 'drizzle-orm';
+import { and, eq, gt, inArray, lt, ne, or, type SQL, sum } from 'drizzle-orm';
 
 import { db, type Db } from '../../db/client.ts';
-import { cars, type FileMap, type PriceTerms, rentals, users, verifications } from '../../db/schema.ts';
+import {
+  balancePayments,
+  cars,
+  type FileMap,
+  type PriceTerms,
+  rentals,
+  users,
+  verifications,
+} from '../../db/schema.ts';
 import { ApiError, notFound } from '../../lib/errors.ts';
 import { getBalance } from '../hosting/balance.ts';
 import { readSettings } from '../settings/store.ts';
@@ -156,32 +164,55 @@ export async function cancelByRenter(id: string, renterId: string) {
   });
 }
 
+export async function paidFromBalance(tx: Db, rentalId: string) {
+  const [row] = await tx
+    .select({ amount: sum(balancePayments.amount).mapWith(Number) })
+    .from(balancePayments)
+    .where(eq(balancePayments.rentalId, rentalId));
+  return row?.amount ?? 0;
+}
+
+const cancelAndRefund = (where: SQL | undefined) =>
+  db.transaction(async (tx) => {
+    const [rental] = await tx.select().from(rentals).where(where).for('update');
+    if (!rental) return;
+    const refund = await paidFromBalance(tx, rental.id);
+    const [updated] = await tx
+      .update(rentals)
+      .set({
+        status: 'cancelled',
+        cancelRequest: 'approved',
+        paidAmount: Math.max(0, rental.paidAmount - refund),
+      })
+      .where(eq(rentals.id, rental.id))
+      .returning();
+    return updated;
+  });
+
 export async function answerCancel(id: string, answer: 'approved' | 'rejected', ownerId?: string) {
   const { carId } = await findRental(id);
   if (ownerId && !(await db.$count(cars, and(eq(cars.id, carId), eq(cars.ownerId, ownerId)))))
     throw notFound();
-  const [rental] = await db
-    .update(rentals)
-    .set(answer === 'approved' ? { status: 'cancelled', cancelRequest: answer } : { cancelRequest: answer })
-    .where(
-      and(
-        eq(rentals.id, id),
-        eq(rentals.cancelRequest, 'pending'),
-        inArray(rentals.status, ['pending', 'confirmed']),
-      ),
-    )
-    .returning();
+  const waiting = and(
+    eq(rentals.id, id),
+    eq(rentals.cancelRequest, 'pending'),
+    inArray(rentals.status, ['pending', 'confirmed']),
+  );
+  if (answer === 'approved') {
+    const cancelled = await cancelAndRefund(waiting);
+    if (!cancelled) throw new ApiError(409, 'already-answered');
+    return cancelled;
+  }
+  const [rental] = await db.update(rentals).set({ cancelRequest: answer }).where(waiting).returning();
   if (!rental) throw new ApiError(409, 'already-answered');
   return rental;
 }
 
 export async function cancelByAdmin(id: string) {
   await findRental(id);
-  const [rental] = await db
-    .update(rentals)
-    .set({ status: 'cancelled', cancelRequest: 'approved' })
-    .where(and(eq(rentals.id, id), inArray(rentals.status, ['pending', 'confirmed'])))
-    .returning();
+  const rental = await cancelAndRefund(
+    and(eq(rentals.id, id), inArray(rentals.status, ['pending', 'confirmed'])),
+  );
   if (!rental) throw new ApiError(409, 'cannot-cancel');
   return rental;
 }
@@ -269,9 +300,12 @@ export async function setPaid(id: string, paid: boolean) {
     const [rental] = await tx.select().from(rentals).where(eq(rentals.id, id)).for('update');
     const allowed = ['confirmed', 'active', 'completed', ...(paid ? [] : ['cancelled'])];
     if (!rental || !allowed.includes(rental.status)) throw new ApiError(409, 'cannot-pay');
+    const fromBalance = rental.status === 'cancelled' ? 0 : await paidFromBalance(tx, id);
+    if (!paid && fromBalance && rental.paidAmount <= fromBalance)
+      throw new ApiError(409, 'paid-from-balance');
     const [updated] = await tx
       .update(rentals)
-      .set({ paidAmount: paid ? rental.total : 0 })
+      .set({ paidAmount: paid ? rental.total : fromBalance })
       .where(eq(rentals.id, id))
       .returning();
     if (!paid && (await getBalance(ownerId, tx)).available < 0) throw new ApiError(409, 'already-withdrawn');

@@ -10,6 +10,7 @@ import { adminRoutes } from './modules/admin/index.ts';
 import { authRoutes } from './modules/auth.ts';
 import { carRoutes } from './modules/cars.ts';
 import { chargerRoutes } from './modules/chargers.ts';
+import { driverRoutes } from './modules/driver/routes.ts';
 import { fileRoutes } from './modules/files.ts';
 import { hostingRoutes } from './modules/hosting/routes.ts';
 import { meRoutes } from './modules/me.ts';
@@ -28,7 +29,7 @@ export function createApp() {
 
   const v1 = Router();
   app.use('/v1', limitRequests(MINUTE, 600));
-  app.use('/v1/admin/settings', express.json({ limit: '1mb' }));
+  app.use(['/v1/admin/settings', '/v1/admin/taxi'], express.json({ limit: '1mb' }));
   app.use('/v1', express.json({ limit: '64kb' }), v1);
   v1.use('/auth', limitRequests(15 * MINUTE, 100), authRoutes);
   v1.use(readUser);
@@ -38,6 +39,7 @@ export function createApp() {
   v1.use('/chargers', chargerRoutes);
   v1.use('/rentals', rentalRoutes);
   v1.use('/hosting', hostingRoutes);
+  v1.use('/driver', driverRoutes);
   v1.use('/files', fileRoutes);
   v1.use('/admin', adminRoutes);
 

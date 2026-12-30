@@ -9,7 +9,17 @@ import { logError } from './errors.ts';
 import { findSession } from './session.ts';
 
 export type Topic =
-  'me' | 'rentals' | 'requests' | 'listings' | 'balance' | 'cars' | 'chargers' | 'settings' | 'admin';
+  | 'me'
+  | 'rentals'
+  | 'requests'
+  | 'listings'
+  | 'balance'
+  | 'earnings'
+  | 'fines'
+  | 'cars'
+  | 'chargers'
+  | 'settings'
+  | 'admin';
 
 type Client = { isAdmin: boolean; userId?: string; tokenHash?: string; expiresAt?: Date };
 

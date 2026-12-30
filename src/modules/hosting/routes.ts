@@ -22,7 +22,8 @@ import { ownerEarning } from '../rentals/pricing.ts';
 import { announceRental, extrasOf } from '../rentals/routes.ts';
 import { answerCancel, answerRental, type Rental, settingsChanged } from '../rentals/service.ts';
 import { readSettings, reasonTexts } from '../settings/store.ts';
-import { getBalance, requestWithdrawal } from './balance.ts';
+import { findRentDebt } from '../driver/rent.ts';
+import { getBalance, requestWithdrawal, taxiCredit } from './balance.ts';
 import { carFields } from './car-fields.ts';
 
 const PHOTO_SLOTS = ['front', 'back', 'side', 'interior'];
@@ -232,8 +233,29 @@ hostingRoutes.post('/requests/:id/cancellation', async (req, res) => {
 });
 
 hostingRoutes.get('/balance', async (_req, res) => {
-  const { withdrawals: rows, ...money } = await getBalance(currentUser(res).id);
-  res.json({ ...money, withdrawals: rows.map(withdrawalDto) });
+  const { id } = currentUser(res);
+  const [balance, rent] = await Promise.all([getBalance(id), findRentDebt(id)]);
+  res.json({
+    available: balance.available,
+    held: balance.held,
+    withdrawals: balance.withdrawals.map(withdrawalDto),
+    payments: balance.payments.map(({ id, amount, createdAt, brand, model, violation }) => ({
+      id,
+      kind: violation === null ? 'rent' : 'fine',
+      title: violation ?? `${brand} ${model}`,
+      amount,
+      createdAt: createdAt.getTime(),
+    })),
+    taxi: balance.taxi.map(({ earning, source }) => ({
+      id: earning.id,
+      provider: source.provider,
+      from: source.fromDay,
+      to: source.toDay,
+      amount: taxiCredit(earning) / 100,
+      received: source.receivedAt !== null,
+    })),
+    rent,
+  });
 });
 
 hostingRoutes.post('/withdrawals', async (req, res) => {

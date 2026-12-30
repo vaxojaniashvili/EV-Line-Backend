@@ -53,7 +53,7 @@ test('a car and its booking are announced to both sides', async () => {
   assert.deepEqual(await ownerSide!.take(), ['balance', 'requests']);
   await renterSide!.take();
   await h.answer(owner.token, body.id, 'confirmed');
-  assert.deepEqual(await renterSide!.take(), ['rentals']);
+  assert.deepEqual(await renterSide!.take(), ['balance', 'rentals']);
   assert.deepEqual(await guest!.take(), []);
 });
 

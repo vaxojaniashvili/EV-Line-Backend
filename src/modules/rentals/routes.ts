@@ -60,7 +60,7 @@ const rentalDto = (rental: service.Rental) => ({
 
 export async function announceRental({ renterId, carId }: service.Rental) {
   const [car] = await db.select({ ownerId: cars.ownerId }).from(cars).where(eq(cars.id, carId));
-  live.tell(renterId, 'rentals');
+  live.tell(renterId, 'rentals', 'balance');
   if (car) live.tell(car.ownerId, 'requests', 'balance');
   live.tellAdmins();
 }

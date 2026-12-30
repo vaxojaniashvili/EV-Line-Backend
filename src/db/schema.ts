@@ -1,6 +1,7 @@
 import { sql } from 'drizzle-orm';
 import {
   boolean,
+  date,
   doublePrecision,
   index,
   integer,
@@ -197,6 +198,7 @@ export const rentals = pgTable(
     pickupPhotos: jsonb().$type<FileMap>(),
     returnPhotos: jsonb().$type<FileMap>(),
     cancelRequest: reviewEnum(),
+    autoPay: boolean().notNull().default(false),
     createdAt: createdAt(),
   },
   (t) => [index().on(t.carId, t.status), index().on(t.renterId)],
@@ -216,6 +218,69 @@ export const withdrawals = pgTable(
     reviewedAt: time(),
   },
   (t) => [index().on(t.userId)],
+);
+
+export const taxiImports = pgTable('taxi_imports', {
+  id: id(),
+  provider: text({ enum: ['bolt', 'yandex'] }).notNull(),
+  fromDay: date().notNull(),
+  toDay: date().notNull(),
+  receivedAt: time(),
+  createdAt: createdAt(),
+});
+
+export const taxiEarnings = pgTable(
+  'taxi_earnings',
+  {
+    id: id(),
+    importId: uuid()
+      .notNull()
+      .references(() => taxiImports.id, { onDelete: 'cascade' }),
+    userId: uuid()
+      .notNull()
+      .references(() => users.id),
+    orders: integer(),
+    netTetri: integer().notNull(),
+    commissionTetri: integer().notNull(),
+    cashTetri: integer().notNull(),
+  },
+  (t) => [uniqueIndex().on(t.importId, t.userId), index().on(t.userId)],
+);
+
+export const fines = pgTable(
+  'fines',
+  {
+    id: id(),
+    driverId: uuid()
+      .notNull()
+      .references(() => users.id),
+    plate: text().notNull(),
+    violation: text().notNull(),
+    amount: integer().notNull(),
+    occurredAt: time().notNull(),
+    dueAt: time(),
+    photos: jsonb().$type<FileMap>().notNull().default({}),
+    paidAt: time(),
+    settledAt: time(),
+    cancelledAt: time(),
+    createdAt: createdAt(),
+  },
+  (t) => [index().on(t.driverId), index().on(t.createdAt)],
+);
+
+export const balancePayments = pgTable(
+  'balance_payments',
+  {
+    id: id(),
+    userId: uuid()
+      .notNull()
+      .references(() => users.id),
+    amount: integer().notNull(),
+    rentalId: uuid().references(() => rentals.id),
+    fineId: uuid().references(() => fines.id),
+    createdAt: createdAt(),
+  },
+  (t) => [index().on(t.userId), index().on(t.rentalId), uniqueIndex().on(t.fineId)],
 );
 
 export const chargers = pgTable('chargers', {

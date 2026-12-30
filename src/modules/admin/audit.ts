@@ -12,7 +12,7 @@ const shorten = (_key: string, value: unknown) =>
   typeof value === 'string' && value.length > MAX_TEXT ? value.slice(0, MAX_TEXT) : value;
 const detailsOf = (req: Request) => (req.body ? JSON.parse(JSON.stringify(req.body, shorten)) : null);
 
-const CHOICES = ['status', 'paid', 'blocked', 'paused', 'featured'];
+const CHOICES = ['status', 'paid', 'blocked', 'paused', 'featured', 'received', 'autoPay', 'mark'];
 function choiceOf(details: unknown) {
   const values = (details ?? {}) as Record<string, unknown>;
   const key = CHOICES.find((name) => ['string', 'boolean'].includes(typeof values[name]));

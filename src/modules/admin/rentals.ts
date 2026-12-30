@@ -9,6 +9,7 @@ import { notFound } from '../../lib/errors.ts';
 import { fileUrls } from '../../lib/files.ts';
 import { currentUser } from '../../lib/session.ts';
 import { idParams } from '../../lib/validation.ts';
+import { setAutoPay } from '../driver/rent.ts';
 import { ownerEarning } from '../rentals/pricing.ts';
 import { announceRental, extrasOf, pickupOf } from '../rentals/routes.ts';
 import { answerCancel, cancelByAdmin, completeByAdmin, setPaid } from '../rentals/service.ts';
@@ -111,6 +112,12 @@ adminRentalRoutes.post('/:id/cancel', async (req, res) => {
 
 adminRentalRoutes.post('/:id/complete', async (req, res) => {
   await announceRental(await completeByAdmin(idParams.parse(req.params).id));
+  res.status(204).end();
+});
+
+adminRentalRoutes.post('/:id/auto-pay', async (req, res) => {
+  const { autoPay } = z.object({ autoPay: z.boolean() }).parse(req.body);
+  await announceRental(await setAutoPay(idParams.parse(req.params).id, autoPay));
   res.status(204).end();
 });
 
