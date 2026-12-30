@@ -97,7 +97,7 @@ export const DEFAULT_SETTINGS: Settings = {
     { days: 7, percent: 10 },
     { days: 14, percent: 15 },
   ],
-  booking: { maxDays: 30, startWithinDays: 14 },
+  booking: { maxDays: 365, startWithinDays: 365 },
   commissionPercent: config.COMMISSION_PERCENT,
   minWithdrawal: 1,
   carPrice: { min: 30, max: 5000 },

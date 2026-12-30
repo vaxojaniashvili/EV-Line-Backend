@@ -17,7 +17,7 @@ const INSPECTION_SLOTS = ['front', 'back', 'left', 'right', 'dashboard'];
 
 const newRentalSchema = z.object({
   carId: z.uuid(),
-  startOffset: z.number().int().min(0).max(90),
+  startOffset: z.number().int().min(0).max(365),
   days: z.number().int().min(1).max(365),
   extras: z
     .array(z.string().max(40))

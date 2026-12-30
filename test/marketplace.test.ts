@@ -96,7 +96,8 @@ test('who may book', async () => {
     .insert(schema.verifications)
     .values({ userId: owner.id, status: 'approved', identity: 'idCard', photos: {} });
   assert.equal((await book(owner.token, carId)).code, 'own-car');
-  assert.equal((await book(renter.token, carId, { days: 31 })).code, 'settings-changed');
+  assert.equal((await book(renter.token, carId, { days: 366 })).code, 'invalid-input');
+  assert.equal((await book(renter.token, carId, { startOffset: 365 })).code, 'settings-changed');
   const twice = await Promise.all([book(renter.token, carId), book(renter.token, carId)]);
   assert.deepEqual(twice.map((r) => r.status).sort(), [201, 409], 'a double tap books once');
 });
@@ -272,10 +273,10 @@ test('guests do not learn the plate or where a car stands', async () => {
 
 test('a booking cannot grow past the longest one', async () => {
   const [owner, renter, admin] = [await h.newUser(), await h.verifiedUser(), await h.newAdmin()];
-  const { body } = await h.book(renter.token, await h.publishedCar(owner.token, admin.token), { days: 29 });
+  const { body } = await h.book(renter.token, await h.publishedCar(owner.token, admin.token), { days: 364 });
   await h.answer(owner.token, body.id, 'confirmed');
   const extend = () => h.call('POST', `/rentals/${body.id}/extend`, renter.token);
-  assert.equal((await extend()).body.days, 30);
+  assert.equal((await extend()).body.days, 365);
   assert.equal((await extend()).code, 'too-long');
 });
 

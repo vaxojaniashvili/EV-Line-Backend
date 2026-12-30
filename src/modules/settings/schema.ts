@@ -87,7 +87,7 @@ export const settingsSchema = z.object({
     .refine(uniqueBy(({ days }: { days: number }) => days)),
   booking: z.object({
     maxDays: z.number().int().min(1).max(365),
-    startWithinDays: z.number().int().min(1).max(90),
+    startWithinDays: z.number().int().min(1).max(365),
   }),
   commissionPercent: percent,
   minWithdrawal: z.number().int().min(1).max(10_000),
